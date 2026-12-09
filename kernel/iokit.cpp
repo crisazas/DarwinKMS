@@ -1018,7 +1018,7 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
-struct { bool down; float x, y; } g_fingers[5];
+struct { bool down, from_edge; float x, y; } g_fingers[5];
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1168,7 +1168,11 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
   constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
-  if (phase == 0 && (f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY)) change |= kFromEdgeTip;
+  // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
+  // recognizers read the flag from each sample, and one that needs some travel before it
+  // begins (the Home gesture from the bottom edge) fails on moves without it.
+  if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
+  if (f.from_edge) change |= kFromEdgeTip;
   bool any = false;
   for (auto& g : g_fingers) any |= g.down;
 
