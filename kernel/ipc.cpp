@@ -1242,7 +1242,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &meta.seqno, 4);
   int32_t uid = static_cast<int32_t>(m->sender_uid), gid = static_cast<int32_t>(m->sender_gid);
-  int32_t audit[8] = {-1, uid, gid, uid, gid, m->sender_pid, m->sender_pid, 1};
+  int32_t audit[8] = {-1, uid, gid, uid, gid, m->sender_pid, 100000, 1};
   memcpy(tr + 20, audit, 32);
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);

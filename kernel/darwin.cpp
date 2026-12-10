@@ -191,7 +191,10 @@ uint32_t default_owner(const char* host_path, int fd) {
     host_path = buf;
   }
   const char* m = strstr(host_path, "/private/var/mobile");
-  return m && (m[19] == 0 || m[19] == '/') ? 501 : 0;
+  if (m && (m[19] == 0 || m[19] == '/')) return 501;
+  const char* u = strstr(host_path, "/Users/");
+  if (u && u[7] != 0 && strncmp(u + 7, "Shared", 6) != 0) return 501;
+  return 0;
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {

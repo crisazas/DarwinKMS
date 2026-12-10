@@ -221,7 +221,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
       int32_t v[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                      static_cast<int32_t>(cr.rgid), pid, pid, 1};
+                      static_cast<int32_t>(cr.rgid), pid, 100000, 1};
       memcpy(out, v, 32);
       return 8;
     }
@@ -722,6 +722,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
+    case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
     case gen::MIG_thread_policy:
     case gen::MIG_mach_port_set_attributes:

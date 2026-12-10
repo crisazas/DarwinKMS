@@ -16,6 +16,7 @@
 #include "darwin.h"
 #include "identity.h"
 #include "ipc.h"
+#include "loader.h"
 #include "log.h"
 #include "proc.h"
 #include "shm.h"
@@ -256,9 +257,25 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_pid_shutdown_sockets:
     case B_auditon:
     case B_setaudit_addr:
-    case B_audit_session_join:
       *out = Sys::ok(0);
       return true;
+    case B_identitysvc:
+      // KAUTH_EXTLOOKUP_REGISTER (0) / RESULT (1): succeed; WORKER (2): block idle
+      // waiting for kernel identity requests (none are generated here).
+      if (a[0] == 2) {
+        uint32_t never = 0;
+        syscall(SYS_futex, &never, 128 /*FUTEX_WAIT_PRIVATE*/, 0, nullptr);
+        *out = Sys::fail(d::EINTR_);
+      } else {
+        *out = Sys::ok(0);
+      }
+      return true;
+    case B_audit_session_join: {
+      uint64_t asid = 100000;
+      ipc::kobject_of(static_cast<uint32_t>(a[0]), &asid);
+      *out = Sys::ok(asid ? asid : 100000);
+      return true;
+    }
     case B_work_interval_ctl: {
       // (operation, id, arg, len). Work intervals tell the scheduler about deadlines;
       // nothing is scheduled by them here. They exist as objects: a joinable one is a
@@ -342,13 +359,37 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = fileport_makefd(static_cast<uint32_t>(a[0]));
       return true;
     case B_csrctl:
-      *out = Sys::fail(d::EPERM_);    // all protections on
+      if (loader::is_macos()) {
+        // Report SIP disabled on macOS guests (no SSV sealing / SF_RESTRICTED on host fs),
+        // so launchd accepts /System/Library/LaunchDaemons plists and PublishesEvents streams.
+        if (a[0] == 1 /*CSR_SYSCALL_GET_ACTIVE_CONFIG*/ && a[1] && a[2] >= 4) {
+          uint32_t cfg = 0x77;
+          memcpy(gp<uint8_t>(a[1]), &cfg, 4);
+        }
+        *out = Sys::ok(0);
+      } else {
+        *out = Sys::fail(d::EPERM_);  // all protections on
+      }
       return true;
     case B_audit_session_self:
-      *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions
+      *out = Sys::ok(ipc::kobject_port(mig::Kobj::kAuditSession, 100000));
       return true;
+    case B_audit_session_port: {
+      if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
+      uint64_t asid = a[0] ? a[0] : 100000;
+      uint32_t port = ipc::kobject_port(mig::Kobj::kAuditSession, asid);
+      memcpy(gp<uint8_t>(a[1]), &port, 4);
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_getaudit_addr:
-      if (a[0] && a[1]) memset(gp<uint8_t>(a[0]), 0, a[1]);
+      if (a[0] && a[1]) {
+        memset(gp<uint8_t>(a[0]), 0, a[1]);
+        if (a[1] >= 40) {
+          int32_t asid = 100000;
+          memcpy(gp<uint8_t>(a[0]) + 36, &asid, 4);
+        }
+      }
       *out = Sys::ok();
       return true;
     case B_kas_info:
