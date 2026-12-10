@@ -931,23 +931,60 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
     return count;
 }
 
+static void set_oom_immune(void) {
+    int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, "-1000\n", 6);
+        (void)w;
+        close(fd);
+    }
+}
+
+static int watchdog_open(void) {
+    int fd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, "1", 1);
+        (void)w;
+        fprintf(stderr, "[oneos-ios-drm] Hardware /dev/watchdog feeder armed (native C, O_CLOEXEC)\n");
+    } else {
+        fprintf(stderr, "[oneos-ios-drm] WARN: --watchdog requested but /dev/watchdog open failed (%s)\n",
+                strerror(errno));
+    }
+    return fd;
+}
+
+static void watchdog_close_magic(int *fd) {
+    if (*fd >= 0) {
+        ssize_t w = write(*fd, "V", 1);
+        (void)w;
+        close(*fd);
+        *fd = -1;
+    }
+}
+
 int main(int argc, char **argv) {
     const char *drm_dev = "/dev/dri/card0";
     int panel_port = 27042;
+    bool use_watchdog = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--drm") && i + 1 < argc) drm_dev = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) panel_port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--watchdog")) use_watchdog = true;
     }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
+    set_oom_immune();
+    int wd_fd = use_watchdog ? watchdog_open() : -1;
+    uint64_t wd_last_ms = now_ms();
+
     kms_t kms;
-    if (kms_init(&kms, drm_dev) < 0) return 1;
+    if (kms_init(&kms, drm_dev) < 0) { watchdog_close_magic(&wd_fd); return 1; }
 
     int listen_fd = display_listen();
-    if (listen_fd < 0) { kms_close(&kms); return 1; }
+    if (listen_fd < 0) { kms_close(&kms); watchdog_close_magic(&wd_fd); return 1; }
     fprintf(stderr, "[oneos-ios-drm] Listening on @%s\n", IDROID_DISPLAY_LINK_NAME);
 
     ev_dev_t evdevs[MAX_EVDEVS];
@@ -970,6 +1007,11 @@ int main(int argc, char **argv) {
 
     while (!g_stop) {
         uint64_t tnow = now_ms();
+        if (wd_fd >= 0 && tnow - wd_last_ms >= 2000) {
+            ssize_t w = write(wd_fd, "1", 1);
+            (void)w;
+            wd_last_ms = tnow;
+        }
         if (host_fd < 0 && tnow - last_host_try >= 500) {
             last_host_try = tnow;
             host_fd = hostlink_connect("127.0.0.1", panel_port);
@@ -1297,5 +1339,6 @@ int main(int argc, char **argv) {
     close(listen_fd);
     for (int i = 0; i < nev; i++) close(evdevs[i].fd);
     kms_close(&kms);
+    watchdog_close_magic(&wd_fd);
     return 0;
 }

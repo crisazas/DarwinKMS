@@ -90,9 +90,9 @@ RESTORED=0
 OLD_CPU_LIMIT=""
 OLD_GPU_PWR=""
 OLD_BL=""
-WATCHDOG_FEED="${ONEOS_WATCHDOG_FEED:-0}"
+DRM_EXTRA_ARGS=""
 THERMAL_PID=""
-WDOG_PID=""
+ZYGOTE_GUARD_PID=""
 CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 KGSL_PWR="/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel"
 BL_PATH="/sys/class/backlight/panel0-backlight/brightness"
@@ -125,12 +125,9 @@ restore_oneui() {
     RESTORED=1
     echo "==> Restoring One UI (mode=\${SWITCH_MODE})..."
     [ -n "\${THERMAL_PID}" ] && kill -TERM "\${THERMAL_PID}" 2>/dev/null || true
-    # Ask the persistent watchdog feeder to write magic-close "V" and close fd 3 cleanly
-    if [ -n "\${WDOG_PID}" ]; then
-        kill -TERM "\${WDOG_PID}" 2>/dev/null || true
-        sleep 0.2
-        kill -9 "\${WDOG_PID}" 2>/dev/null || true
-    fi
+    [ -n "\${ZYGOTE_GUARD_PID}" ] && kill -TERM "\${ZYGOTE_GUARD_PID}" 2>/dev/null || true
+    sleep 0.1
+    [ -n "\${ZYGOTE_GUARD_PID}" ] && kill -9 "\${ZYGOTE_GUARD_PID}" 2>/dev/null || true
     [ -n "\${THERMAL_PID}" ] && kill -9 "\${THERMAL_PID}" 2>/dev/null || true
     if [ "\${KEEP_RUNNING}" != "1" ]; then
         kill_idroid
@@ -216,7 +213,8 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
     ')"
     [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
-    echo "==> [full] True OneOS takeover: stopping One UI zygote (0% Android UI, Rescue Party untouched)..."
+    echo "==> [full] True OneOS takeover: stopping One UI zygote (0% Android UI, native C /dev/watchdog feeder, Rescue Party untouched)..."
+    DRM_EXTRA_ARGS="--watchdog"
     setprop ctl.stop bootchecker 2>/dev/null || true
     setprop ctl.stop zygote 2>/dev/null || true
     [ -n "\$(getprop init.svc.zygote_secondary)" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
@@ -224,30 +222,23 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     sleep 0.5
     kill -9 \$(pidof system_server 2>/dev/null || true) 2>/dev/null || true
     kill -9 \$(pidof zygote64 2>/dev/null || true) 2>/dev/null || true
-    # Keep zygote stopped while DarwinKMS is active. Hardware /dev/watchdog is NOT armed
-    # by default (so a killed shell can never trigger a SoC reset); set ONEOS_WATCHDOG_FEED=1
-    # only on devices whose bootloader arms /dev/watchdog without a native watchdogd.
+    # Keep zygote stopped while DarwinKMS is active (hardware /dev/watchdog is fed
+    # directly in C inside oneos-ios-drm with O_CLOEXEC, oom_score_adj=-1000, and magic-close 'V').
     (
         echo -1000 > /proc/\$\$/oom_score_adj 2>/dev/null || true
-        WD_OPEN=0
-        if [ "\${WATCHDOG_FEED}" = "1" ] && [ -c /dev/watchdog ] && exec 3>/dev/watchdog 2>/dev/null; then
-            WD_OPEN=1
-            trap '[ "\$WD_OPEN" = 1 ] && printf V >&3 2>/dev/null; exec 3>&- 2>/dev/null; exit 0' INT TERM EXIT
-        fi
         while true; do
-            [ "\$WD_OPEN" = 1 ] && printf 1 >&3 2>/dev/null || true
             [ "\$(getprop init.svc.zygote 2>/dev/null)" = "running" ] && setprop ctl.stop zygote 2>/dev/null || true
             sleep 2
         done
     ) >/dev/null 2>&1 &
-    WDOG_PID=\$!
+    ZYGOTE_GUARD_PID=\$!
     # In --mode full, system_server (and Samsung SSRM) are stopped, while Linux kernel/AOP
     # hardware thermal protection (tsens, thermal-engine, BCL) stays active. Release SSRM's
-    # stale screen-off clamp and run a 0.5 s stepped CPU/GPU + battery thermal guard:
+    # stale screen-off clamp and run a 0.5 s stepped Snapdragon 8 Elite thermal guard:
     #   normal  : 80% CPU clocks + GPU pwrlevel 0
-    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (CPU/GPU >= 70 C or battery >= 41 C)
-    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (CPU/GPU >= 76 C or battery >= 43 C)
-    #   release : back to normal below 64 C CPU/GPU and 39 C battery
+    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (CPU/GPU >= 75 C or battery >= 45 C)
+    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (CPU/GPU >= 82 C or battery >= 47 C)
+    #   hysteresis: step 2 -> step 1 at <= 74 C / <= 44 C; step 1 -> normal at <= 68 C / <= 42 C
     [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
     (
@@ -274,14 +265,21 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
             batt="\$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
             case "\$batt" in ''|*[!0-9]*) batt=0 ;; esac
             want="\$LEVEL"
-            if [ "\$maxt" -ge 76000 ] || [ "\$batt" -ge 430 ]; then
+            if [ "\$LEVEL" -lt 0 ]; then
+                want=0
+            fi
+            if [ "\$maxt" -ge 82000 ] || [ "\$batt" -ge 470 ]; then
                 want=2
-            elif [ "\$maxt" -ge 70000 ] || [ "\$batt" -ge 410 ]; then
-                [ "\$LEVEL" -lt 1 ] && want=1
-            elif [ "\$maxt" -le 64000 ] && [ "\$batt" -le 390 ]; then
-                want=0
-            elif [ "\$LEVEL" -lt 0 ]; then
-                want=0
+            elif [ "\$LEVEL" = 2 ]; then
+                if [ "\$maxt" -le 74000 ] && [ "\$batt" -le 440 ]; then
+                    want=1
+                fi
+            elif [ "\$maxt" -ge 75000 ] || [ "\$batt" -ge 450 ]; then
+                want=1
+            elif [ "\$LEVEL" = 1 ]; then
+                if [ "\$maxt" -le 68000 ] && [ "\$batt" -le 420 ]; then
+                    want=0
+                fi
             fi
             if [ "\$want" != "\$LEVEL" ]; then
                 if [ "\$want" = 2 ]; then
@@ -330,7 +328,7 @@ if [ -w /sys/class/lcd/panel/vrr_lfd ]; then
     echo "client=disp scope=normal fix=1" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
 fi
 
-"\${STAGE}/bin/oneos-ios-drm" --drm /dev/dri/card0 --port 27042 || true
+"\${STAGE}/bin/oneos-ios-drm" --drm /dev/dri/card0 --port 27042 \${DRM_EXTRA_ARGS} || true
 EOF
 
 # Launch the detached on-device supervisor and tail its log on the host.
