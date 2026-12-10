@@ -85,6 +85,7 @@ const Entry kEntries[] = {
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
     {"kern.num_threads", {0}, [] { return i32(20480); }},
+    {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
     {"kern.bootsessionuuid", {0}, [] { return str("6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10"); }},
     {"kern.osvariant_status", {0}, [] { return i64(0); }},

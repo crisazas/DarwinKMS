@@ -201,6 +201,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -1195,6 +1196,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
           if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
           return Sys::ok();
+        case 0x80187301u: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }
+          if (!a[2]) return Sys::fail(d::EFAULT_);
+          uint64_t out_fd_ptr = 0;
+          memcpy(&out_fd_ptr, gp<uint8_t>(a[2]) + 16, 8);
+          if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
+          int pfd[2];
+          if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
+          static int g_fsevents_wr[8];
+          static int g_fsevents_n = 0;
+          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
+          int32_t rfd = pfd[0];
+          memcpy(gp<uint8_t>(out_fd_ptr), &rfd, 4);
+          return Sys::ok();
+        }
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
@@ -1445,6 +1461,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
       return Sys::ok();
     case B_csops: case B_csops_audittoken: return csops(c, a);
+    case B_ptrace:
+      // PT_DENY_ATTACH (31): no debugger is attached; accept cleanly.
+      return a[0] == 31 ? Sys::ok() : Sys::fail(d::EPERM_);
     case B___mac_syscall: {
       const char* policy = gstr(a[0]);
       uint32_t call = static_cast<uint32_t>(a[1]);
@@ -1523,6 +1542,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "Quarantine") == 0) {
+        if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        return Sys::fail(d::ENOENT_);      // no quarantine attribute on proc/file
+      }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
     }
@@ -1590,7 +1613,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ETIMEDOUT_);
     }
     case B_gettid: {
-      // gettid(uid*, gid*): per-thread credentials; none set
+      // gettid(uid*, gid*): per-thread credentials (pthread_getugid_np)
+      uint32_t uid = 0, gid = 0;
+      if (proc::assumed_identity(&uid, &gid)) {
+        if (a[0]) memcpy(gp<uint8_t>(a[0]), &uid, 4);
+        if (a[1]) memcpy(gp<uint8_t>(a[1]), &gid, 4);
+        return Sys::ok(0);
+      }
       if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
       if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
       return Sys::fail(d::ESRCH_);

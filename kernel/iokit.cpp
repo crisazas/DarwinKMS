@@ -736,7 +736,8 @@ void add_accelerator() {
   };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
-  n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
+  n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
+             "IOAccelerator", "IOService", "IORegistryEntry", "OSObject"};
   n.id = top + 1;
   n.planes = 1;
   n.props.t = Value::kDict;
@@ -1772,8 +1773,9 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
-constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
-constexpr uint32_t kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
+constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsagePageKeyboard = 0x07, kUsagePageConsumer = 0x0C,
+                   kUsagePageDigitizer = 0x0D;
+constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
 // way up the phone is held, which the AOP works out itself, as locationd looks them up:
@@ -1792,6 +1794,7 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool down, moved; int source; float start_x, start_y, last_x, last_y; } g_trackpad{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1930,6 +1933,14 @@ struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
   uint32_t down, flags, press_count;
 };
 static_assert(sizeof(HidKeyboardEventData) == 32);
+
+struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double x, y, z;
+  uint32_t button_mask, pad;
+};
+static_assert(sizeof(HidPointerEventData) == 48);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -2240,28 +2251,83 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->num));
 }
 
+void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidPointerEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = 0;  // relative
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 17;  // kIOHIDEventTypePointer
+  q.e.options = 0;
+  q.e.x = dx;
+  q.e.y = dy;
+  q.e.z = 0.0;
+  q.e.button_mask = button_mask;
+  hid_enqueue(d, &q, sizeof q);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
-    HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!d) return;
-    if (in.kind == hostlink::Input::kDisconnected) {
-      for (uint32_t i = 0; i < 5; ++i) {
-        auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
+      if (in.kind == hostlink::Input::kDisconnected) {
+        for (uint32_t i = 0; i < 5; ++i) {
+          auto& f = g_fingers[i];
+          if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+        }
+        return;
       }
-      return;
+      if (in.a >= 5) return;
+      auto& f = g_fingers[in.a];
+      if (in.b == 0) {
+        // A new panel may already be taking input while the old connection is closing.
+        if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
+        f.source = in.source;
+      } else if (f.source != in.source) return;
+      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+    } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+      // Desktop pointer mode (no touchscreen digitizer): translate finger 0 into a relative
+      // trackpad with tap-to-click.
+      if (in.kind == hostlink::Input::kDisconnected) {
+        if (g_trackpad.down && g_trackpad.source == in.source) g_trackpad.down = false;
+        return;
+      }
+      if (in.a != 0) return;
+      const float cx = in.x < 0 ? 0 : in.x > 1 ? 1 : in.x;
+      const float cy = in.y < 0 ? 0 : in.y > 1 ? 1 : in.y;
+      if (in.b == 0) {
+        g_trackpad = {true, false, in.source, cx, cy, cx, cy};
+      } else if (!g_trackpad.down || g_trackpad.source != in.source) {
+        return;
+      } else if (in.b == 1) {
+        const double dx = static_cast<double>(cx - g_trackpad.last_x) * kPanelWidth * 0.65;
+        const double dy = static_cast<double>(cy - g_trackpad.last_y) * kPanelHeight * 0.65;
+        const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
+        const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
+        if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
+        g_trackpad.last_x = cx;
+        g_trackpad.last_y = cy;
+        if (dx != 0.0 || dy != 0.0) pointer_from_host(*p, dx, dy, 0, in.time_ns);
+      } else {
+        const bool tap = (in.b == 2 && !g_trackpad.moved);
+        g_trackpad.down = false;
+        if (tap) {
+          pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+          pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+        }
+      }
     }
-    if (in.a >= 5) return;
-    auto& f = g_fingers[in.a];
-    if (in.b == 0) {
-      // A new panel may already be taking input while the old connection is closing.
-      if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
-      f.source = in.source;
-    } else if (f.source != in.source) return;
-    touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
+    HidService* d = (page == kUsagePageKeyboard)
+                        ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
+                        : nullptr;
+    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    if (d) key_from_host(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kWheel) {
     if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) wheel_from_host(*d, in.y);
   } else if (in.kind == hostlink::Input::kSensor) {
@@ -2287,7 +2353,8 @@ void input_from_host(const hostlink::Input& in) {
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim";
+         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
+         cls == "IOHIDSystem";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -2654,10 +2721,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
-      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
-          g_conns[rq.kobj_data].type == kHidFastPathClientType) {
-        Connection& c = g_conns[rq.kobj_data];
-        if (rd.u32() != 0) { out.ret = kIOReturnUnsupported; return true; }
+      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size()) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
+      Connection& c = g_conns[rq.kobj_data];
+      const Node& n = g_nodes[c.node];
+      uint32_t mtype = rd.u32();
+      if (c.type == kHidFastPathClientType) {
+        if (mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
         if (!c.fast_path) {
           uint64_t addr = 0;
           if (vm::map_anon(&addr, kFastPathBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -2670,8 +2742,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kFastPathBytes);
         return true;
       }
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() ||
-          !conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService") || rd.u32() != 0) {
+      if (conforms(n, "IOHIDSystem")) {
+        // Shared EvGlobals memory page for WindowServer's IOHIDCreateSharedMemory.
+        static uint64_t g_hid_sys_mem = 0;
+        constexpr uint64_t kHidSysBytes = 64 * 1024;
+        if (!g_hid_sys_mem) {
+          if (vm::map_anon(&g_hid_sys_mem, kHidSysBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+        }
+        out.u64(g_hid_sys_mem);
+        out.u64(kHidSysBytes);
+        return true;
+      }
+      if (!conforms(n, "IOHIDEventService") || mtype != 0) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -3028,7 +3113,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
-          for (int l = 1; l <= 4 && !swap.surface; ++l) swap.surface = ids[l];
+          for (int l = 1; l <= 4 && !swap.surface; ++l) {
+            if (!ids[l]) continue;
+            if (l > 1) {
+              // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
+              // cursor-only swaps so they do not replace the primary scanout surface.
+              iosurface::Props lay;
+              void* base = nullptr;
+              if (!iosurface::hold(ids[l], &lay, &base)) continue;
+              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
+              iosurface::unhold(ids[l]);
+              if (!full) continue;
+            }
+            swap.surface = ids[l];
+          }
           if (inband.size() >= 0x2d0) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];

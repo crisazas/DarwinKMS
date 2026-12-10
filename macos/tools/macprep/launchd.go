@@ -32,14 +32,15 @@ var cliKeepLabels = map[string]bool{
 
 // Additional GUI daemons kept active in -mode gui.
 var guiKeepLabels = map[string]bool{
-	"com.apple.WindowServer":          true,
-	"com.apple.hidd":                  true,
-	"com.apple.loginwindow":           true,
-	"com.apple.audio.coreaudiod":      true,
-	"com.apple.UserEventAgent-System": true,
-	"com.apple.lsd":                   true,
-	"com.apple.iconservices.iconservicesagent": true,
-	"com.apple.iconservices.iconservicesd":     true,
+	"com.apple.WindowServer":                    true,
+	"com.apple.hidd":                            true,
+	"com.apple.logind":                          true,
+	"com.apple.loginwindow":                     true,
+	"com.apple.audio.coreaudiod":                true,
+	"com.apple.UserEventAgent-System":           true,
+	"com.apple.lsd":                             true,
+	"com.apple.iconservices.iconservicesagent":  true,
+	"com.apple.iconservices.iconservicesd":      true,
 }
 
 // Daemons always pruned (missing hardware, crash-looping, or telemetry).
@@ -76,6 +77,10 @@ var macDisabledLabels = map[string]bool{
 	"com.apple.corerepaird":                   true,
 	"com.apple.remoted":                       true,
 	"com.apple.CSCSupportd":                   true,
+	"com.apple.clocksyncd":                    true,
+	"com.apple.powerd":                        true, // deadlocks with opendirectoryd at boot without IOPM
+	"com.apple.AppSSODaemon":                  true, // enterprise Platform SSO crashes on startup and stalls LoginUIKit
+	"com.apple.AppSSOAgent.login":             true,
 }
 
 func jobProgram(job map[string]any) string {
@@ -93,10 +98,17 @@ func jobProgram(job map[string]any) string {
 func pruneLaunchdCmd(args []string) error {
 	fl := flag.NewFlagSet("prune-launchd", flag.ExitOnError)
 	mode := fl.String("mode", "cli", "profile: cli or gui")
-	probeCmd := fl.String("probe-cmd", "", "optional RunAtLoad /bin/sh -c command job injected as dev.darwinkms.macos-probe")
+	probeCmd := fl.String("probe-cmd", "", "optional RunAtLoad /bin/dash -c command job injected as dev.darwinkms.macos-probe")
+	disableCSV := fl.String("disable", "", "optional comma-separated extra labels to disable")
 	_ = fl.Parse(args)
 	if fl.NArg() != 1 {
 		usage()
+	}
+	extraDisable := map[string]bool{}
+	for _, s := range strings.Split(*disableCSV, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			extraDisable[s] = true
+		}
 	}
 	root := fl.Arg(0)
 	xpcDir := filepath.Join(root, "System/Library/xpc")
@@ -137,7 +149,7 @@ func pruneLaunchdCmd(args []string) error {
 				removed++
 				continue
 			}
-			if macDisabledLabels[label] {
+			if macDisabledLabels[label] || extraDisable[label] {
 				delete(lds, key)
 				removed++
 				continue

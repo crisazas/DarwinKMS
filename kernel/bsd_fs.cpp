@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -61,19 +62,46 @@ const Mount kMounts[] = {
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     {"/private/var", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
     {"/private/preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000003},
+    {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+};
+
+// macOS SSV mounts: distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
+const Mount kMacMounts[] = {
+    {"/", "apfs", "com.apple.os.update-0000000000000000@/dev/disk0s1s1", 0x1 | 0x1000 | 0x4000 | 0x8000 | 0x800000 | 0x40000000, 0x1000001},
+    {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
     {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000003},
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
+const Mount* active_mounts(int* count) {
+  if (loader::is_macos()) {
+    *count = sizeof kMacMounts / sizeof kMacMounts[0];
+    return kMacMounts;
+  }
+  *count = sizeof kMounts / sizeof kMounts[0];
+  return kMounts;
+}
+
 const Mount& mount_of(const char* guest) {
-  const Mount* best = &kMounts[0];
+  int n_mounts = 0;
+  const Mount* ms = active_mounts(&n_mounts);
+  const Mount* best = &ms[0];
   size_t best_len = 1;
-  for (const auto& m : kMounts) {
+  for (int i = 0; i < n_mounts; ++i) {
+    const auto& m = ms[i];
     size_t n = strlen(m.on);
     if (n > best_len && strncmp(guest, m.on, n) == 0 && (guest[n] == 0 || guest[n] == '/')) {
       best = &m;
       best_len = n;
+    }
+  }
+  // On macOS, firmlinked RW trees (/private, /Users, /Library, /Applications) live on Data.
+  if (loader::is_macos() && best == &ms[0]) {
+    static const char* const kDataPrefixes[] = {"/private", "/Users", "/Library", "/Applications", "/tmp", "/var"};
+    for (const char* p : kDataPrefixes) {
+      size_t n = strlen(p);
+      if (strncmp(guest, p, n) == 0 && (guest[n] == 0 || guest[n] == '/')) return ms[2];
     }
   }
   return *best;
@@ -684,8 +712,10 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
 const char* mount_point(int32_t fsid) {
-  for (const auto& m : kMounts)
-    if (m.fsid == fsid) return m.on;
+  int n_mounts = 0;
+  const Mount* ms = active_mounts(&n_mounts);
+  for (int i = 0; i < n_mounts; ++i)
+    if (ms[i].fsid == fsid) return ms[i].on;
   return nullptr;
 }
 
@@ -723,12 +753,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_getfsstat64: {
-      constexpr int kCount = sizeof kMounts / sizeof kMounts[0];
-      if (!a[0]) { *out = Sys::ok(kCount); return true; }
+      int n_mounts = 0;
+      const Mount* ms = active_mounts(&n_mounts);
+      if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true; }
       int max = static_cast<int>(a[1] / 2168), k = 0;
-      for (; k < kCount && k < max; ++k) {
-        path::resolve(kMounts[k].on, true, hp);
-        fill_statfs(kMounts[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+      for (; k < n_mounts && k < max; ++k) {
+        path::resolve(ms[k].on, true, hp);
+        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;

@@ -51,6 +51,50 @@ case "${MODE}" in
         adb shell "mkdir -p ${DST}/disks ${DST}/scratch && if [ ! -f ${DST}/disks/disk0s1 ]; then truncate -s 128G ${DST}/disks/disk0s1 && ${DST}/ikernel --root ${DST}/root --scratch ${DST}/scratch --panel-port 0 /sbin/newfs_apfs -C -v 'Macintosh HD' /dev/disk0s1; fi"
         adb shell "if [ -x ${DST}/macprep ]; then ${DST}/macprep prune-launchd -mode cli ${DST}/root; fi"
         ;;
+    gui)
+        echo "==> Streaming macOS Fase 2 GUI frameworks/CoreServices/Fonts/HIDPlugins/ICU/Wallpapers (~10.0 GiB) -> ${DST}/root ..."
+        tar -C "${ROOT_SRC}" \
+            --exclude='System/Library/PrivateFrameworks/CoreRE.framework' \
+            --exclude='System/Library/PrivateFrameworks/MediaAnalysis.framework' \
+            --exclude='System/Library/PrivateFrameworks/VisualLookUp.framework' \
+            --exclude='System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework' \
+            --exclude='System/Library/PrivateFrameworks/VoiceServices.framework' \
+            --exclude='System/Library/PrivateFrameworks/CoreSceneUnderstanding.framework' \
+            --exclude='System/Library/PrivateFrameworks/CVNLP.framework' \
+            --exclude='System/Library/PrivateFrameworks/EmbeddingCore.framework' \
+            -cf - \
+            usr/share/icu \
+            usr/share/langid \
+            usr/share/zoneinfo.default \
+            usr/share/locale \
+            usr/share/sandbox \
+            "Library/User Pictures" \
+            "System/Library/Desktop Pictures/Solid Colors" \
+            System/Library/CoreServices \
+            System/Library/Frameworks \
+            System/Library/PrivateFrameworks \
+            System/Library/Fonts \
+            System/Library/ColorSync \
+            System/Library/Displays \
+            System/Library/HIDPlugins \
+            System/Library/CoreImage \
+            System/Library/Audio \
+            System/Library/Security \
+            System/Library/Keychains \
+            System/Library/LaunchAgents \
+            "System/Library/Keyboard Layouts" \
+            "System/Library/Input Methods" \
+            System/Library/Extensions/AppleMetalOpenGLRenderer.bundle \
+            System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle \
+            System/Library/Extensions/AGXMetalG13X.bundle \
+            | adb exec-in "tar -C ${DST}/root -xf -"
+        # APFS Data-volume resolver symlink checked by SetupAssistantFramework + .AppleSetupDone + timezone link.
+        adb shell "mkdir -p ${DST}/root/.resolve ${DST}/root/private/var/db/timezone && \
+            ln -sfn .. ${DST}/root/.resolve/33 && \
+            ln -sfn /usr/share/zoneinfo.default ${DST}/root/private/var/db/timezone/zoneinfo && \
+            touch ${DST}/root/private/var/db/.AppleSetupDone"
+        adb shell "if [ -x ${DST}/macprep ]; then ${DST}/macprep prune-launchd -mode gui ${DST}/root; fi"
+        ;;
     full)
         echo "==> Streaming full macOS rootfs -> ${DST}/root ..."
         tar -C "${ROOT_SRC}" -cf - . | adb exec-in "tar -C ${DST}/root -xf -"
@@ -59,7 +103,7 @@ case "${MODE}" in
         echo "==> Pushed ikernel only to ${DST}/ikernel"
         ;;
     *)
-        echo "Usage: macos/scripts/macos-stage.sh [cli|full|ikernel]" >&2
+        echo "Usage: macos/scripts/macos-stage.sh [cli|gui|full|ikernel]" >&2
         exit 2
         ;;
 esac

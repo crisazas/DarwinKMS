@@ -299,6 +299,10 @@ func buildMacRegistry(dt *dtNode) *regNode {
 
 	added := map[string][]kv{
 		"sep": {{"sepfw-loaded", vData(u32(1))}},
+		// Report an H10 SoC generation in IODeviceTree:/arm-io so MobileGestalt marks
+		// universal-buffer-compression / buffer-compression unsupported and QuartzCore
+		// composites into an 8-bit BGRA framebuffer instead of 2-plane 10-bit 'b3a8'.
+		"arm-io": {{"soc-generation", vData("H10\x00")}},
 		"chosen": {
 			{"display-scale", vData(u32(2))},
 			{"certificate-production-status", vData(u32(1))},
@@ -351,20 +355,49 @@ func buildMacRegistry(dt *dtNode) *regNode {
 
 	tree := dtToNodes(dt)
 
+	ioResources := service("IOResources", "IOResources", baseChain, vDict{
+		{"IOKit", vBool(true)},
+		{"IOBSD", vBool(true)},
+		{"IOConsoleUsers", vBool(true)},
+	}, id)
+	ioResources.children = []*regNode{
+		service("AppleKeyStore", "AppleKeyStore", baseChain, nil, id),
+		{
+			name:   "IOHIDSystem",
+			class:  "IOHIDSystem",
+			chain:  append([]string{"IOHIDSystem"}, baseChain...),
+			planes: 1,
+			id:     id.take(),
+			props: vDict{
+				{"IOClass", vStr("IOHIDSystem")},
+				{"IOProviderClass", vStr("IOResources")},
+				{"IOUserClientClass", vStr("IOHIDParamUserClient")},
+				{"HIDIdleTime", vNum(0)},
+				{"HIDClickTime", vNum(500000000)},
+				{"HIDKeyRepeat", vNum(83333333)},
+				{"HIDInitialKeyRepeat", vNum(500000000)},
+				{"HIDClickSpace", vData(append(u32(5), u32(5)...))},
+				{"HIDParameters", vDict{
+					{"HIDClickTime", vNum(500000000)},
+					{"HIDKeyRepeat", vNum(83333333)},
+					{"HIDInitialKeyRepeat", vNum(500000000)},
+					{"HIDPointerAcceleration", vNum(0x10000)},
+					{"HIDScrollAcceleration", vNum(0x10000)},
+					{"HIDTrackpadAcceleration", vNum(0x10000)},
+					{"HIDClickSpace", vData(append(u32(5), u32(5)...))},
+				}},
+			},
+		},
+	}
+
 	services := []*regNode{
-		service("IOResources", "IOResources", baseChain, vDict{
-			{"IOKit", vBool(true)},
-			{"IOBSD", vBool(true)},
-			{"IOConsoleUsers", vBool(true)},
-		}, id),
 		service("AppleMobileFileIntegrity", "AppleMobileFileIntegrity", baseChain, nil, id),
 		service("IOPMrootDomain", "IOPMrootDomain", baseChain, vDict{
 			{"SleepSupported", vBool(false)},
 			{"System Capabilities", vNum(0x1f)},
 		}, id),
-		service("IOCoreSurfaceRoot", "IOSurfaceRoot", baseChain, nil, id),
+		service("IOSurfaceRoot", "IOSurfaceRoot", baseChain, nil, id),
 		service("AppleSEPManager", "AppleSEPManager", baseChain, nil, id),
-		service("AppleKeyStore", "AppleKeyStore", baseChain, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", baseChain, nil, id),
 		service("IOUserServer", "IOUserServer", baseChain, nil, id),
 	}
@@ -534,13 +567,15 @@ func buildMacRegistry(dt *dtNode) *regNode {
 	}
 	drop(tree, "wlan")
 	drop(tree, "baseband")
+	drop(tree, "dispext0")
+	drop(tree, "dart-dispext0")
 
 	dispNode := find(tree, "disp0")
 	if dispNode != nil {
 		dispNode.children = append(dispNode.children, &regNode{
 			name:   "disp0",
 			class:  "IOMobileFramebufferShim",
-			chain:  append([]string{"IOMobileFramebufferShim", "AppleCLCD2", "IOMobileFramebufferAP", "IOMobileFramebuffer"}, baseChain...),
+			chain:  append([]string{"IOMobileFramebufferShim", "AppleCLCD2", "AppleCLCD", "IOMobileFramebufferAP", "IOMobileFramebuffer"}, baseChain...),
 			planes: 1,
 			id:     id.take(),
 			props: vDict{
@@ -548,6 +583,66 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				{"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")},
 				{"IOMFBDisplayExternal", vBool(false)},
+				{"IOMFBUUID", vStr("00000000-0000-0000-0000-000000000001")},
+				{"DisplayContainerID", vStr("00000000-0000-0000-0000-000000000001")},
+				{"IOMFBDisplayRefresh", vU32(60)},
+				{"Transport", vDict{
+					{"Downstream", vStr("Embedded")},
+					{"Upstream", vStr("Embedded")},
+				}},
+				{"DisplayAttributes", vDict{
+					{"ProductAttributes", vDict{
+						{"ManufacturerID", vStr("APP")},
+						{"LegacyManufacturerID", vU32(0x0610)},
+						{"ProductID", vU32(0xA050)},
+						{"ProductName", vStr("Color LCD")},
+						{"SerialNumber", vU32(0)},
+						{"YearOfManufacture", vU32(2025)},
+						{"WeekOfManufacture", vU32(1)},
+						{"MaxHorizontalImageSize", vU32(6)},
+						{"MaxVerticalImageSize", vU32(13)},
+					}},
+					{"DefaultColorSpaceIsSRGB", vBool(true)},
+					{"Chromaticity", vDict{
+						{"Red", vDict{{"X", vU32(41943)}, {"Y", vU32(21627)}}},
+						{"Green", vDict{{"X", vU32(19661)}, {"Y", vU32(39322)}}},
+						{"Blue", vDict{{"X", vU32(9830)}, {"Y", vU32(3932)}}},
+					}},
+					{"DefaultWhitePoint", vDict{{"X", vU32(20493)}, {"Y", vU32(21561)}}},
+				}},
+				{"ColorElements", vArray{
+					vDict{
+						{"ID", vU32(1)},
+						{"PixelEncoding", vU32(0)},
+						{"Depth", vU32(8)},
+						{"Colorimetry", vU32(1)},
+						{"EOTF", vU32(0)},
+						{"DynamicRange", vU32(0)},
+						{"Range", vU32(0)},
+						{"Score", vU32(1)},
+					},
+				}},
+				{"TimingElements", vArray{
+					vDict{
+						{"ID", vU32(1)},
+						{"IsPreferred", vBool(true)},
+						{"IsVirtual", vBool(false)},
+						{"Score", vU32(1)},
+						{"HorizontalAttributes", vDict{
+							{"Active", vU32(1080)},
+							{"Total", vU32(1160)},
+							{"PreciseSyncRate", vU32(60 << 16)},
+							{"SyncRate", vU32(60 << 16)},
+						}},
+						{"VerticalAttributes", vDict{
+							{"Active", vU32(2340)},
+							{"Total", vU32(2400)},
+							{"PreciseSyncRate", vU32(60 << 16)},
+							{"SyncRate", vU32(60 << 16)},
+						}},
+						{"ColorModes", vArray{vU32(1)}},
+					},
+				}},
 			},
 		})
 	}
@@ -583,7 +678,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				{"IODeviceTree", vStr("IODeviceTree")},
 			}},
 		},
-		children: []*regNode{platform, tree},
+		children: []*regNode{ioResources, platform, tree},
 	}
 }
 
