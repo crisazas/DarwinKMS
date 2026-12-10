@@ -22,11 +22,15 @@ mkdir -p "${OUT}"
 
 BUILD_TURNIP=0
 BUILD_IKERNEL=1
+BUILD_GPU_HOST=1
+SKIP_TURNIP=0
 for arg in "$@"; do
     case "${arg}" in
         --turnip) BUILD_TURNIP=1 ;;
+        --no-turnip) SKIP_TURNIP=1 ;;
         --no-ikernel) BUILD_IKERNEL=0 ;;
-        *) echo "Usage: oneos/build.sh [--turnip] [--no-ikernel]" >&2; exit 2 ;;
+        --no-gpu-host) BUILD_GPU_HOST=0 ;;
+        *) echo "Usage: oneos/build.sh [--turnip] [--no-turnip] [--no-ikernel] [--no-gpu-host]" >&2; exit 2 ;;
     esac
 done
 
@@ -42,15 +46,27 @@ echo "==> Building oneos-ios-drm..."
 "${CC}" -O2 -Wall -Wextra -Wno-unused-parameter \
     "${SCRIPT_DIR}/src/oneos-ios-drm.c" -landroid -lnativewindow -o "${OUT}/oneos-ios-drm"
 
-RVG="${REPO_ROOT}/work/src/reims-vgpu"
-CXX="${NDK_BIN}/aarch64-linux-android33-clang++"
-RVG_LIB_DIR=""
-if [ -f "${REPO_ROOT}/build/gpu/dist/lib/libreims_vgpu.so" ]; then
-    RVG_LIB_DIR="${REPO_ROOT}/build/gpu/dist/lib"
-elif [ -f "${REPO_ROOT}/build/from-apk/lib/arm64-v8a/libreims_vgpu.so" ]; then
-    RVG_LIB_DIR="${REPO_ROOT}/build/from-apk/lib/arm64-v8a"
-fi
-if [ -d "${RVG}" ] && [ -n "${RVG_LIB_DIR}" ]; then
+if [ "${BUILD_GPU_HOST}" = "1" ]; then
+    RVG="${REPO_ROOT}/work/src/reims-vgpu"
+    CXX="${NDK_BIN}/aarch64-linux-android33-clang++"
+    RVG_LIB_DIR=""
+    if [ -f "${REPO_ROOT}/build/gpu/dist/lib/libreims_vgpu.so" ]; then
+        RVG_LIB_DIR="${REPO_ROOT}/build/gpu/dist/lib"
+    elif [ -f "${REPO_ROOT}/build/from-apk/lib/arm64-v8a/libreims_vgpu.so" ]; then
+        RVG_LIB_DIR="${REPO_ROOT}/build/from-apk/lib/arm64-v8a"
+    fi
+    if [ ! -d "${RVG}" ] || [ -z "${RVG_LIB_DIR}" ]; then
+        cat >&2 <<EOF
+ERROR: Cannot build gpu-host because reims-vgpu sources or libreims_vgpu.so are missing.
+  Expected sources : ${RVG}
+  Expected library : ${REPO_ROOT}/build/gpu/dist/lib/libreims_vgpu.so
+Run the upstream reproducible GPU build first:
+  sh scripts/gpu-sources.sh
+  ANDROID_NDK="${NDK}" sh scripts/build-gpu.sh lib
+Or pass --no-gpu-host if you only want to compile the OneOS C tools (e.g. CI).
+EOF
+        exit 1
+    fi
     echo "==> Building gpu-host (with ONEOS_LINEAR_DISPLAY support)..."
     "${CXX}" -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter \
         -I "${RVG}/crates/reims-vgpu-c/include" \
@@ -67,12 +83,15 @@ if [ "${BUILD_IKERNEL}" = "1" ]; then
     ANDROID_NDK="${NDK}" sh "${REPO_ROOT}/scripts/build.sh"
 fi
 
-if [ "${BUILD_TURNIP}" = "1" ] || [ ! -f "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" ]; then
+if [ "${SKIP_TURNIP}" = "0" ] && { [ "${BUILD_TURNIP}" = "1" ] || [ ! -f "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" ]; }; then
     echo "==> Building Mesa 26.3.1 Turnip KGSL (Android arm64)..."
     ANDROID_NDK="${NDK}" bash "${SCRIPT_DIR}/turnip/build-turnip-android.sh"
 fi
 
+BUILT=("${OUT}/oneos-turnip-exec" "${OUT}/display-relay" "${OUT}/oneos-ios-drm")
+[ "${BUILD_GPU_HOST}" = "1" ] && BUILT+=("${OUT}/gpu-host")
+[ "${BUILD_IKERNEL}" = "1" ] && BUILT+=("${REPO_ROOT}/build/android/ikernel")
+[ "${SKIP_TURNIP}" = "0" ] && BUILT+=("${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so")
+
 echo "==> OneOS iDroid build complete:"
-ls -lh "${OUT}/oneos-turnip-exec" "${OUT}/display-relay" "${OUT}/oneos-ios-drm" \
-    "${REPO_ROOT}/build/android/ikernel" \
-    "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" 2>/dev/null || true
+ls -lh "${BUILT[@]}"

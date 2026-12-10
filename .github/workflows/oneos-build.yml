@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Verifies that the OneOS native binaries (oneos-turnip-exec, display-relay, oneos-ios-drm)
+# and ikernel compile cleanly from source with Android NDK 29 on a clean Linux runner.
+name: OneOS Build
+
+on:
+  push:
+    branches: [main]
+    paths: ['oneos/**', 'gpu/host/display_out.hpp', '.github/workflows/oneos-build.yml']
+  pull_request:
+    paths: ['oneos/**', 'gpu/host/display_out.hpp', '.github/workflows/oneos-build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell syntax
+        run: |
+          bash -n oneos/build.sh
+          bash -n oneos/scripts/oneos-ios-switch.sh
+          bash -n oneos/turnip/build-turnip-android.sh
+
+      - name: Ensure Android NDK 29
+        run: |
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          if [ ! -d "$NDK" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" >/dev/null
+          fi
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+
+      - name: Build OneOS binaries and ikernel
+        run: |
+          bash oneos/build.sh --no-gpu-host --no-turnip
+          file build/oneos/bin/oneos-turnip-exec build/oneos/bin/display-relay build/oneos/bin/oneos-ios-drm build/android/ikernel

@@ -15,7 +15,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 STAGE="/data/local/tmp/oneos-ios"
 IDROID_DIR="/data/local/tmp/idroid"
 GPU_DIR="/data/local/tmp/idroid-gpu"
-MODE="${ONEOS_IOS_MODE:-freeze}"   # fast | freeze | full
+MODE="${ONEOS_IOS_MODE:-full}"     # full (recommended) | fast | freeze (experimental)
 RES="${ONEOS_IOS_RES:-1080x2340}"
 HZ="${ONEOS_IOS_HZ:-120}"
 PUSH=0
@@ -27,8 +27,8 @@ Usage: oneos/scripts/oneos-ios-switch.sh [options]
 
 Options:
   --push                    Push OneOS binaries, ikernel & Turnip to S25 before starting
-  --mode fast|freeze|full   One UI background handling (default: freeze)
-  --fast | --freeze | --full
+  --mode full|fast|freeze   One UI background handling (default: full)
+  --full | --fast | --freeze
   --res WxH                 gpu-host display mode (default: 1080x2340)
   --hz N                    iOS panel refresh rate (default: 120)
   --keep-running            Leave iOS running in background when returning to One UI
@@ -39,7 +39,7 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --push) PUSH=1; shift ;;
-        --mode) MODE="${2:-freeze}"; shift 2 ;;
+        --mode) MODE="${2:-full}"; shift 2 ;;
         --fast) MODE="fast"; shift ;;
         --freeze) MODE="freeze"; shift ;;
         --full) MODE="full"; shift ;;
@@ -82,10 +82,15 @@ FROZEN_PIDS=""
 STOPPED_ZYGOTE=0
 OLD_CPU_LIMIT=""
 OLD_GPU_PWR=""
+OLD_DISABLE_RESCUE="\$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
 THERMAL_PID=""
 WDOG_PID=""
 CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 KGSL_PWR="/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel"
+
+# Snapshot original SSRM limits while One UI is active (before pausing SurfaceFlinger/zygote)
+[ -r "\${CFL}" ] && OLD_CPU_LIMIT="\$(cat "\${CFL}" 2>/dev/null || true)"
+[ -r "\${KGSL_PWR}" ] && OLD_GPU_PWR="\$(cat "\${KGSL_PWR}" 2>/dev/null || true)"
 
 COMPOSER_SVC=""
 for c in vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
@@ -102,19 +107,25 @@ kill_idroid() {
 
 restore_oneui() {
     echo "==> Restoring One UI (mode=\${SWITCH_MODE})..."
+    [ -n "\${THERMAL_PID}" ] && kill -TERM "\${THERMAL_PID}" 2>/dev/null || true
+    # Ask the persistent watchdog feeder to write magic-close "V" and close fd 3 cleanly
+    if [ -n "\${WDOG_PID}" ]; then
+        kill -TERM "\${WDOG_PID}" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "\${WDOG_PID}" 2>/dev/null || true
+    fi
     [ -n "\${THERMAL_PID}" ] && kill -9 "\${THERMAL_PID}" 2>/dev/null || true
-    [ -n "\${WDOG_PID}" ] && kill -9 "\${WDOG_PID}" 2>/dev/null || true
-    # Disarm Samsung softdog cleanly with magic-close "V" before restarting One UI
-    printf V > /dev/watchdog 2>/dev/null || true
-    [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
     if [ "\${KEEP_RUNNING}" != "1" ]; then
         kill_idroid
     fi
-    [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
-    [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
+    # Restore original SSRM CPU/GPU limits (falling back to unlocked -1/0 if unset)
+    [ -w "\${CFL}" ] && echo "\${OLD_CPU_LIMIT:--1}" > "\${CFL}" 2>/dev/null || true
+    [ -w "\${KGSL_PWR}" ] && echo "\${OLD_GPU_PWR:-0}" > "\${KGSL_PWR}" 2>/dev/null || true
     for p in /sys/devices/system/cpu/cpufreq/policy*; do
         cat "\$p/cpuinfo_max_freq" > "\$p/scaling_max_freq" 2>/dev/null || true
     done
+    # Revert Rescue Party suppression back to its pre-switch value
+    setprop persist.sys.disable_rescue "\${OLD_DISABLE_RESCUE:-false}" 2>/dev/null || true
     [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
     sleep 0.3
     setprop ctl.start surfaceflinger 2>/dev/null || true
@@ -136,6 +147,8 @@ if ! pgrep -x gpu-host >/dev/null 2>&1; then
     sleep 0.5
     cd "\${GPU_DIR}"
     rm -f host.log
+    # Note: display-relay runs directly as root (no run-as, no Android iDroid APK required);
+    # reusing upstream's 1-file relay keeps our diff to gpu/host/display_out.hpp minimal.
     (ONEOS_LINEAR_DISPLAY=1 HOME="\${GPU_DIR}" TMPDIR="\${GPU_DIR}/tmp" LD_LIBRARY_PATH="\${GPU_DIR}/lib" \
         setsid "\${STAGE}/bin/oneos-turnip-exec" "\${GPU_DIR}/turnip/libvulkan_freedreno.so" \
         ./bin/gpu-host -v --display "\${STAGE}/bin/display-relay" --mode "${RES}" @idroid-gpu \
@@ -176,11 +189,16 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     sleep 0.5
     kill -9 \$(pidof system_server 2>/dev/null || true) 2>/dev/null || true
     kill -9 \$(pidof zygote64 2>/dev/null || true) 2>/dev/null || true
-    # Disarm & feed Samsung's 100s WatchdogSoftdog ("V" = ping + magic-close) and keep zygote stopped
+    # Hold /dev/watchdog open on a persistent fd (avoids arming/disarming 30x/min),
+    # send keepalive pings every 2 s, and emit magic-close "V" cleanly on SIGTERM/EXIT.
     (
+        WD_OPEN=0
+        if [ -c /dev/watchdog ] && exec 3>/dev/watchdog 2>/dev/null; then
+            WD_OPEN=1
+            trap '[ "\$WD_OPEN" = 1 ] && printf V >&3 2>/dev/null; exec 3>&- 2>/dev/null; exit 0' INT TERM EXIT
+        fi
         while true; do
-            printf V > /dev/watchdog 2>/dev/null || true
-            [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+            [ "\$WD_OPEN" = 1 ] && printf 1 >&3 2>/dev/null || true
             [ "\$(getprop init.svc.zygote 2>/dev/null)" = "running" ] && setprop ctl.stop zygote 2>/dev/null || true
             sleep 2
         done
@@ -191,14 +209,8 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     # Release Samsung SSRM screen-off clamp with OneOS 78C/68C balanced thermal guard:
     # 80% nominal clocks (~2.82/3.58 GHz + full GPU pwrlevel 0) under 78 C,
     # 60% clocks + GPU pwrlevel 3 above 78 C, releasing back to 80% below 68 C.
-    if [ -w "\${CFL}" ]; then
-        OLD_CPU_LIMIT="\$(cat "\${CFL}" 2>/dev/null || true)"
-        echo -1 > "\${CFL}" 2>/dev/null || true
-    fi
-    if [ -w "\${KGSL_PWR}" ]; then
-        OLD_GPU_PWR="\$(cat "\${KGSL_PWR}" 2>/dev/null || true)"
-        echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
-    fi
+    [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
+    [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
     (
         P0="/sys/devices/system/cpu/cpufreq/policy0"
         P6="/sys/devices/system/cpu/cpufreq/policy6"

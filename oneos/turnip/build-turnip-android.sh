@@ -20,14 +20,14 @@ MESA_SHA256="${TURNIP_MESA_SHA256:-4e4e438eac7b840a9383988cbb7c08dad8041da544b93
 MESA_URL="https://archive.mesa3d.org/mesa-${MESA_VER}.tar.xz"
 
 OUT="${REPO_ROOT}/build/turnip-android"
-CACHE="${REPO_ROOT}/work/cache"
+CACHE="${TURNIP_MESA_CACHE:-${REPO_ROOT}/work/cache}"
 SRC="${OUT}/src"
 BLD="${OUT}/bld"
 TAR="${CACHE}/mesa-${MESA_VER}.tar.xz"
 
 mkdir -p "${OUT}" "${CACHE}"
 
-# Find meson >= 1.4.0 or create a pinned venv
+# Find meson >= 1.4.0 (override via MESON=/path/to/meson) or create a pinned venv
 meson_ok() {
     command -v "$1" >/dev/null 2>&1 || return 1
     local ver maj min
@@ -39,7 +39,7 @@ meson_ok() {
 
 MESON="${MESON:-}"
 if [ -z "${MESON}" ]; then
-    for cand in "${OUT}/venv/bin/meson" "${REPO_ROOT}/../../out/turnip/venv/bin/meson" /opt/oneos-venv/bin/meson meson; do
+    for cand in "${OUT}/venv/bin/meson" meson; do
         if meson_ok "${cand}"; then MESON="${cand}"; break; fi
     done
 fi
@@ -51,14 +51,9 @@ if [ -z "${MESON}" ]; then
 fi
 
 if [ ! -f "${TAR}" ]; then
-    # Reuse parent OneOS cache if present, otherwise download cleanly
-    if [ -f "${REPO_ROOT}/../../out/arch-cache/mesa-${MESA_VER}.tar.xz" ]; then
-        cp "${REPO_ROOT}/../../out/arch-cache/mesa-${MESA_VER}.tar.xz" "${TAR}"
-    else
-        echo "==> Downloading Mesa ${MESA_VER}..."
-        curl -fL --retry 3 -o "${TAR}.tmp" "${MESA_URL}"
-        mv -f "${TAR}.tmp" "${TAR}"
-    fi
+    echo "==> Downloading Mesa ${MESA_VER}..."
+    curl -fL --retry 3 -o "${TAR}.tmp" "${MESA_URL}"
+    mv -f "${TAR}.tmp" "${TAR}"
 fi
 
 if [ "${MESA_VER}" = "26.3.1" ] && [ -n "${MESA_SHA256}" ]; then
@@ -109,8 +104,22 @@ if new not in s:
         raise SystemExit("ERROR: kgsl_device_get_gpu_timestamp anchor not found")
     p_knl.write_text(s.replace(old, new, 1))
 
+# Verify upstream Mesa 26.3.1 already advertises KHR/EXT_calibrated_timestamps and sets
+# timestampPeriod = 1e9 / ALWAYS_ON_FREQUENCY (19.2 MHz -> 52.083 ns, matching cntvct_el0).
+p_dev = root / "src/freedreno/vulkan/tu_device.cc"
+sd = p_dev.read_text()
+for needle in (
+    ".KHR_calibrated_timestamps = device->info->props.has_persistent_counter,",
+    ".EXT_calibrated_timestamps = device->info->props.has_persistent_counter,",
+    "props->timestampPeriod = 1000000000.0 / static_cast<float>(ALWAYS_ON_FREQUENCY);",
+):
+    if needle not in sd:
+        raise SystemExit(f"ERROR: expected calibrated timestamp wiring missing in tu_device.cc: {needle}")
+
 # Allow ONEOS_LINEAR_DISPLAY=1 to force DRM_FORMAT_MOD_LINEAR on Android Native Buffer
 # swapchains so msm_drm direct KMS scanout displays zero-copy RGBA_8888 without tiling.
+# Must be paired with gpu/host/display_out.hpp setting AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+# so Qualcomm gralloc allocates the backing AHardwareBuffer in linear layout as well.
 p_img = root / "src/freedreno/vulkan/tu_image.cc"
 si = p_img.read_text()
 old_i = """      plane_layouts = a_plane_layouts;
@@ -148,6 +157,8 @@ endian = 'little'
 EOF
 
 if [ ! -f "${BLD}/build.ninja" ]; then
+    # Note: -Dandroid-stub=true is Mesa's standard flag for cross-compiling Turnip with the
+    # standalone Android NDK outside AOSP (uses Mesa's built-in VNDK/libhardware header stubs).
     "${MESON}" setup "${BLD}" "${SRC}/mesa-${MESA_VER}" \
         --cross-file "${OUT}/android-aarch64.ini" \
         --buildtype=release \
