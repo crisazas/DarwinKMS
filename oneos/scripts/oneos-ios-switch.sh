@@ -93,7 +93,7 @@ KGSL_PWR="/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel"
 [ -r "\${KGSL_PWR}" ] && OLD_GPU_PWR="\$(cat "\${KGSL_PWR}" 2>/dev/null || true)"
 
 COMPOSER_SVC=""
-for c in vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
+for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
     [ -n "\$(getprop init.svc.\$c)" ] && { COMPOSER_SVC="\$c"; break; }
 done
 [ -n "\${COMPOSER_SVC}" ] || COMPOSER_SVC="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer' || true)"
