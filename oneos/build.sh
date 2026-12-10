@@ -11,11 +11,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-NDK="${ANDROID_NDK:-${HOME}/Android/Sdk/ndk/29.0.14206865}"
-[ -d "${NDK}" ] || NDK="${HOME}/dev/env/android-sdk/ndk/29.0.14206865"
-NDK_BIN="$(echo "${NDK}"/toolchains/llvm/prebuilt/*/bin)"
+NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+if [ -z "${NDK}" ]; then
+    for cand in "${ANDROID_HOME:-}/ndk/29.0.14206865" "${HOME}/Android/Sdk/ndk/29.0.14206865"; do
+        [ -d "${cand}" ] && { NDK="${cand}"; break; }
+    done
+fi
+[ -n "${NDK}" ] && [ -d "${NDK}" ] || {
+    echo "ERROR: Android NDK 29 not found (set ANDROID_NDK=/path/to/ndk/29.0.14206865)" >&2
+    exit 1
+}
+NDK_BINS=("${NDK}"/toolchains/llvm/prebuilt/*/bin)
+if [ "${#NDK_BINS[@]}" -ne 1 ] || [ ! -d "${NDK_BINS[0]}" ]; then
+    echo "ERROR: expected exactly one NDK prebuilt toolchain dir under ${NDK}, found ${#NDK_BINS[@]}" >&2
+    exit 1
+fi
+NDK_BIN="${NDK_BINS[0]}"
 CC="${NDK_BIN}/aarch64-linux-android33-clang"
-[ -x "${CC}" ] || { echo "ERROR: Android NDK 29 not found at ${NDK}" >&2; exit 1; }
+[ -x "${CC}" ] || { echo "ERROR: ${CC} not found" >&2; exit 1; }
 
 OUT="${REPO_ROOT}/build/oneos/bin"
 mkdir -p "${OUT}"
@@ -39,7 +52,7 @@ echo "==> Building oneos-turnip-exec..."
     "${SCRIPT_DIR}/src/oneos-turnip-exec.c" -o "${OUT}/oneos-turnip-exec"
 
 echo "==> Building oneos-ios-drm..."
-"${CC}" -O2 -Wall -Wextra -Wno-unused-parameter \
+"${CC}" -O2 -Wall -Wextra -Werror \
     "${SCRIPT_DIR}/src/oneos-ios-drm.c" -landroid -lnativewindow -o "${OUT}/oneos-ios-drm"
 
 echo "==> Building oneos-ios-audio..."
@@ -75,7 +88,7 @@ EOF
         -I "${REPO_ROOT}/kernel" \
         "${REPO_ROOT}/gpu/host/gpu-host.cpp" -o "${OUT}/gpu-host" \
         -L "${RVG_LIB_DIR}" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
-        -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
+        -Wl,-rpath,'$ORIGIN/../lib'
 fi
 
 if [ "${BUILD_IKERNEL}" = "1" ]; then

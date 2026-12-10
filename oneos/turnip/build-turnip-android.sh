@@ -7,16 +7,37 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-NDK="${ANDROID_NDK:-${HOME}/Android/Sdk/ndk/29.0.14206865}"
-[ -d "${NDK}" ] || NDK="${HOME}/dev/env/android-sdk/ndk/29.0.14206865"
-NDK_BIN="$(echo "${NDK}"/toolchains/llvm/prebuilt/*/bin)"
+NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+if [ -z "${NDK}" ]; then
+    for cand in "${ANDROID_HOME:-}/ndk/29.0.14206865" "${HOME}/Android/Sdk/ndk/29.0.14206865"; do
+        [ -d "${cand}" ] && { NDK="${cand}"; break; }
+    done
+fi
+[ -n "${NDK}" ] && [ -d "${NDK}" ] || {
+    echo "ERROR: Android NDK 29 not found (set ANDROID_NDK=/path/to/ndk/29.0.14206865)" >&2
+    exit 1
+}
+NDK_BINS=("${NDK}"/toolchains/llvm/prebuilt/*/bin)
+if [ "${#NDK_BINS[@]}" -ne 1 ] || [ ! -d "${NDK_BINS[0]}" ]; then
+    echo "ERROR: expected exactly one NDK prebuilt toolchain dir under ${NDK}, found ${#NDK_BINS[@]}" >&2
+    exit 1
+fi
+NDK_BIN="${NDK_BINS[0]}"
 [ -x "${NDK_BIN}/aarch64-linux-android33-clang" ] || {
-    echo "ERROR: Android NDK 29 not found at ${NDK} (set ANDROID_NDK)" >&2
+    echo "ERROR: ${NDK_BIN}/aarch64-linux-android33-clang not found" >&2
     exit 1
 }
 
 MESA_VER="${TURNIP_MESA_VER:-26.3.1}"
-MESA_SHA256="${TURNIP_MESA_SHA256:-4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961}"
+if [ "${MESA_VER}" = "26.3.1" ]; then
+    MESA_SHA256="${TURNIP_MESA_SHA256:-4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961}"
+else
+    MESA_SHA256="${TURNIP_MESA_SHA256:-}"
+    if [ -z "${MESA_SHA256}" ]; then
+        echo "ERROR: TURNIP_MESA_SHA256 is required when overriding TURNIP_MESA_VER (${MESA_VER})" >&2
+        exit 1
+    fi
+fi
 MESA_URL="https://archive.mesa3d.org/mesa-${MESA_VER}.tar.xz"
 
 OUT="${REPO_ROOT}/build/turnip-android"
@@ -56,12 +77,10 @@ if [ ! -f "${TAR}" ]; then
     mv -f "${TAR}.tmp" "${TAR}"
 fi
 
-if [ "${MESA_VER}" = "26.3.1" ] && [ -n "${MESA_SHA256}" ]; then
-    got_sha="$(sha256sum "${TAR}" | awk '{print $1}')"
-    if [ "${got_sha}" != "${MESA_SHA256}" ]; then
-        echo "ERROR: ${TAR} SHA-256 mismatch (want ${MESA_SHA256}, got ${got_sha})" >&2
-        exit 1
-    fi
+got_sha="$(sha256sum "${TAR}" | awk '{print $1}')"
+if [ "${got_sha}" != "${MESA_SHA256}" ]; then
+    echo "ERROR: ${TAR} SHA-256 mismatch (want ${MESA_SHA256}, got ${got_sha})" >&2
+    exit 1
 fi
 
 if [ ! -f "${SRC}/mesa-${MESA_VER}/meson.build" ]; then

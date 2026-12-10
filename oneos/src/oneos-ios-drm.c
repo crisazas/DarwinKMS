@@ -130,6 +130,11 @@ static uint32_t drm_find_prop(int fd, uint32_t obj_id, uint32_t obj_type, const 
     if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) < 0 || !op.count_props) return 0;
     uint32_t *pids = calloc(op.count_props, sizeof(uint32_t));
     uint64_t *pvals = calloc(op.count_props, sizeof(uint64_t));
+    if (!pids || !pvals) {
+        free(pids);
+        free(pvals);
+        return 0;
+    }
     uint32_t found = 0;
     op.props_ptr = (uint64_t)(uintptr_t)pids;
     op.prop_values_ptr = (uint64_t)(uintptr_t)pvals;
@@ -155,14 +160,22 @@ static bool drm_plane_has_modifier(int fd, uint32_t plane_id, uint64_t want_mod)
     struct drm_mode_get_blob blob = {.blob_id = (uint32_t)blob_id};
     if (xioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0 || blob.length < sizeof(struct drm_format_modifier_blob))
         return false;
-    uint8_t *buf = calloc(1, blob.length);
+    uint32_t alloc_len = blob.length;
+    uint8_t *buf = calloc(1, alloc_len);
+    if (!buf) return false;
     blob.data = (uint64_t)(uintptr_t)buf;
     bool hit = false;
-    if (xioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) == 0) {
+    if (xioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) == 0 &&
+        blob.length >= sizeof(struct drm_format_modifier_blob)) {
+        uint32_t valid_len = blob.length < alloc_len ? blob.length : alloc_len;
         struct drm_format_modifier_blob *hdr = (struct drm_format_modifier_blob *)buf;
-        struct drm_format_modifier *mods = (struct drm_format_modifier *)(buf + hdr->modifiers_offset);
-        for (uint32_t m = 0; m < hdr->count_modifiers; m++) {
-            if (mods[m].modifier == want_mod) { hit = true; break; }
+        if (hdr->modifiers_offset <= valid_len &&
+            (uint64_t)hdr->count_modifiers * sizeof(struct drm_format_modifier) <=
+                (uint64_t)(valid_len - hdr->modifiers_offset)) {
+            struct drm_format_modifier *mods = (struct drm_format_modifier *)(buf + hdr->modifiers_offset);
+            for (uint32_t m = 0; m < hdr->count_modifiers; m++) {
+                if (mods[m].modifier == want_mod) { hit = true; break; }
+            }
         }
     }
     free(buf);
@@ -180,6 +193,7 @@ static int kms_atomic_init(kms_t *k) {
     struct drm_mode_get_plane_res pr = {0};
     if (xioctl(k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) < 0 || !pr.count_planes) return -1;
     uint32_t *planes = calloc(pr.count_planes, sizeof(uint32_t));
+    if (!planes) return -1;
     pr.plane_id_ptr = (uint64_t)(uintptr_t)planes;
     if (xioctl(k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) < 0) { free(planes); return -1; }
 
@@ -258,7 +272,10 @@ static int kms_atomic_init(kms_t *k) {
             areq.count_props_ptr = (uint64_t)(uintptr_t)a_counts;
             areq.props_ptr = (uint64_t)(uintptr_t)a_props;
             areq.prop_values_ptr = (uint64_t)(uintptr_t)a_vals;
-            (void)xioctl(k->fd, DRM_IOCTL_MODE_ATOMIC, &areq);
+            if (xioctl(k->fd, DRM_IOCTL_MODE_ATOMIC, &areq) < 0) {
+                fprintf(stderr, "[oneos-ios-drm] WARN: alt-mode timing transition (%uHz) failed (%s)\n",
+                        k->alt_mode.vrefresh, strerror(errno));
+            }
             struct drm_mode_destroy_blob adb = {.blob_id = alt_cb.blob_id};
             xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &adb);
         }
@@ -308,7 +325,18 @@ static int kms_atomic_init(kms_t *k) {
     return 0;
 }
 
+static void dumb_destroy(int fd, dumb_buf_t *b) {
+    if (b->map) munmap(b->map, b->size);
+    if (b->fb_id) xioctl(fd, DRM_IOCTL_MODE_RMFB, &b->fb_id);
+    if (b->handle) {
+        struct drm_mode_destroy_dumb dreq = {.handle = b->handle};
+        xioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    }
+    memset(b, 0, sizeof(*b));
+}
+
 static int dumb_create(int fd, uint32_t w, uint32_t h, dumb_buf_t *b) {
+    memset(b, 0, sizeof(*b));
     struct drm_mode_create_dumb creq = {0};
     creq.width = w;
     creq.height = h;
@@ -325,25 +353,25 @@ static int dumb_create(int fd, uint32_t w, uint32_t h, dumb_buf_t *b) {
     fb.bpp = 32;
     fb.depth = 24;
     fb.handle = b->handle;
-    if (xioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) return -1;
+    if (xioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) {
+        dumb_destroy(fd, b);
+        return -1;
+    }
     b->fb_id = fb.fb_id;
 
     struct drm_mode_map_dumb mreq = {.handle = b->handle};
-    if (xioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) return -1;
+    if (xioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        dumb_destroy(fd, b);
+        return -1;
+    }
     b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mreq.offset);
-    if (b->map == MAP_FAILED) { b->map = NULL; return -1; }
+    if (b->map == MAP_FAILED) {
+        b->map = NULL;
+        dumb_destroy(fd, b);
+        return -1;
+    }
     memset(b->map, 0, b->size);
     return 0;
-}
-
-static void dumb_destroy(int fd, dumb_buf_t *b) {
-    if (b->map) munmap(b->map, b->size);
-    if (b->fb_id) xioctl(fd, DRM_IOCTL_MODE_RMFB, &b->fb_id);
-    if (b->handle) {
-        struct drm_mode_destroy_dumb dreq = {.handle = b->handle};
-        xioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-    }
-    memset(b, 0, sizeof(*b));
 }
 
 static void ahb_slots_clear(kms_t *k) {
@@ -385,19 +413,23 @@ static int kms_init(kms_t *k, const char *dev_path) {
     struct drm_mode_card_res res = {0};
     if (xioctl(k->fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
         perror("GETRESOURCES");
-        return -1;
+        goto fail;
     }
     uint32_t *conns = calloc(res.count_connectors ? res.count_connectors : 1, sizeof(uint32_t));
     uint32_t *crtcs = calloc(res.count_crtcs ? res.count_crtcs : 1, sizeof(uint32_t));
     uint32_t *encs  = calloc(res.count_encoders ? res.count_encoders : 1, sizeof(uint32_t));
     uint32_t *fbs   = calloc(res.count_fbs ? res.count_fbs : 1, sizeof(uint32_t));
+    if (!conns || !crtcs || !encs || !fbs) {
+        free(conns); free(crtcs); free(encs); free(fbs);
+        goto fail;
+    }
     res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
     res.crtc_id_ptr      = (uint64_t)(uintptr_t)crtcs;
     res.encoder_id_ptr   = (uint64_t)(uintptr_t)encs;
     res.fb_id_ptr        = (uint64_t)(uintptr_t)fbs;
     if (xioctl(k->fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
         free(conns); free(crtcs); free(encs); free(fbs);
-        return -1;
+        goto fail;
     }
 
     int best_prio = -1;
@@ -417,6 +449,10 @@ static int kms_init(kms_t *k, const char *dev_path) {
         uint32_t *cencs = calloc(c.count_encoders ? c.count_encoders : 1, sizeof(uint32_t));
         uint32_t *props = calloc(c.count_props ? c.count_props : 1, sizeof(uint32_t));
         uint64_t *pvals = calloc(c.count_props ? c.count_props : 1, sizeof(uint64_t));
+        if (!modes || !cencs || !props || !pvals) {
+            free(modes); free(cencs); free(props); free(pvals);
+            continue;
+        }
         c.modes_ptr = (uint64_t)(uintptr_t)modes;
         c.encoders_ptr = (uint64_t)(uintptr_t)cencs;
         c.props_ptr = (uint64_t)(uintptr_t)props;
@@ -485,7 +521,7 @@ static int kms_init(kms_t *k, const char *dev_path) {
 
     if (!best_conn || !best_crtc) {
         fprintf(stderr, "[oneos-ios-drm] ERROR: no connected DRM output\n");
-        return -1;
+        goto fail;
     }
 
     k->conn_id = best_conn;
@@ -500,7 +536,7 @@ static int kms_init(kms_t *k, const char *dev_path) {
     if (dumb_create(k->fd, k->w, k->h, &k->dumb[0]) < 0 ||
         dumb_create(k->fd, k->w, k->h, &k->dumb[1]) < 0) {
         fprintf(stderr, "[oneos-ios-drm] ERROR: dumb FB creation failed\n");
-        return -1;
+        goto fail;
     }
 
     if (kms_atomic_init(k) < 0) {
@@ -513,13 +549,21 @@ static int kms_init(kms_t *k, const char *dev_path) {
         crtc.mode = k->mode;
         if (xioctl(k->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
             perror("SETCRTC");
-            return -1;
+            goto fail;
         }
     }
     fprintf(stderr, "[oneos-ios-drm] Active DRM output: conn=%u crtc=%u plane=%u mode=%ux%u@%uHz atomic=%d in_fence=%d ubwc_mod=%d\n",
             k->conn_id, k->crtc_id, k->plane_id, k->w, k->h, k->mode.vrefresh,
             k->atomic ? 1 : 0, k->prop_plane_in_fence_fd ? 1 : 0, k->supports_ubwc_mod ? 1 : 0);
     return 0;
+
+fail:
+    dumb_destroy(k->fd, &k->dumb[0]);
+    dumb_destroy(k->fd, &k->dumb[1]);
+    xioctl(k->fd, DRM_IOCTL_DROP_MASTER, NULL);
+    close(k->fd);
+    k->fd = -1;
+    return -1;
 }
 
 /* Present fb_id, taking ownership of in_fence_fd (always closes it if >= 0).
@@ -669,17 +713,17 @@ static ahb_slot_t *kms_register_ahb(kms_t *k, uint64_t id, AHardwareBuffer *ahb)
     return s;
 }
 
-static void kms_present_ahb(kms_t *k, ahb_slot_t *s) {
+static bool kms_present_ahb(kms_t *k, ahb_slot_t *s) {
     if (s->zero_copy && s->fb_id) {
         kms_present_fb(k, s->fb_id);
-        return;
+        return true;
     }
     /* Fallback: mmap DMA-BUF and convert RGBA -> XRGB into dumb FB */
     const native_handle_t *nh = AHardwareBuffer_getNativeHandle(s->ahb);
-    if (!nh || nh->numFds < 1 || nh->data[0] < 0) return;
+    if (!nh || nh->numFds < 1 || nh->data[0] < 0) return false;
     size_t map_sz = (size_t)s->stride * s->h * 4;
     uint32_t *src = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, nh->data[0], 0);
-    if (src == MAP_FAILED) return;
+    if (src == MAP_FAILED) return false;
 
     int back = 1 - k->dumb_idx;
     dumb_buf_t *db = &k->dumb[back];
@@ -698,6 +742,7 @@ static void kms_present_ahb(kms_t *k, ahb_slot_t *s) {
     munmap(src, map_sz);
     kms_present_fb(k, db->fb_id);
     k->dumb_idx = back;
+    return true;
 }
 
 /* ==================== @idroid-display listener ==================== */
@@ -820,7 +865,7 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
     int best_touch_idx = -1;
     int best_touch_prio = -1;
 
-    for (int i = 0; i < 32 && count < max_n; i++) {
+    for (int i = 0; i < 32; i++) {
         char path[64];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -858,11 +903,13 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
                 e = &devs[best_touch_idx];
                 best_touch_prio = prio;
             } else {
+                if (count >= max_n) { close(fd); continue; }
                 best_touch_idx = count;
                 best_touch_prio = prio;
                 e = &devs[count++];
             }
         } else {
+            if (count >= max_n) { close(fd); continue; }
             e = &devs[count++];
         }
 
@@ -1000,10 +1047,14 @@ int main(int argc, char **argv) {
                         poll(&fp, 1, 200);
                         close(qfence);
                     }
-                    kms_present_ahb(&kms, qs);
-                    if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
-                    shown_seq = qseq;
-                    frames++;
+                    if (kms_present_ahb(&kms, qs)) {
+                        if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
+                        shown_seq = qseq;
+                        frames++;
+                    } else {
+                        /* Fallback mmap failed: release qseq immediately so gpu-host never stalls. */
+                        display_send_pkt(disp_fd, kDisplayReleased, qseq, 0, 0, 0);
+                    }
                 }
             }
         }
@@ -1097,10 +1148,14 @@ int main(int argc, char **argv) {
                                 poll(&fp, 1, 200);
                                 close(fence_fd);
                             }
-                            kms_present_ahb(&kms, s);
-                            if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
-                            shown_seq = seq;
-                            frames++;
+                            if (kms_present_ahb(&kms, s)) {
+                                if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
+                                shown_seq = seq;
+                                frames++;
+                            } else {
+                                /* Fallback mmap failed: release seq immediately so gpu-host never stalls. */
+                                display_send_pkt(disp_fd, kDisplayReleased, seq, 0, 0, 0);
+                            }
                         }
                     } else {
                         if (fence_fd >= 0) close(fence_fd);

@@ -90,7 +90,7 @@ RESTORED=0
 OLD_CPU_LIMIT=""
 OLD_GPU_PWR=""
 OLD_BL=""
-OLD_DISABLE_RESCUE="\$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
+WATCHDOG_FEED="${ONEOS_WATCHDOG_FEED:-0}"
 THERMAL_PID=""
 WDOG_PID=""
 CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
@@ -147,8 +147,6 @@ restore_oneui() {
     for p in /sys/devices/system/cpu/cpufreq/policy*; do
         cat "\$p/cpuinfo_max_freq" > "\$p/scaling_max_freq" 2>/dev/null || true
     done
-    # Revert Rescue Party suppression back to its pre-switch value
-    setprop persist.sys.disable_rescue "\${OLD_DISABLE_RESCUE:-false}" 2>/dev/null || true
     [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
     sleep 0.3
     setprop ctl.start surfaceflinger 2>/dev/null || true
@@ -217,10 +215,8 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
         \$2 ~ /^u0_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" { printf "%s ", \$1 }
     ')"
     [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
-    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
-    echo "==> [full] True OneOS takeover: stopping One UI zygote + arming /dev/watchdog feeder (0% Android UI, 0 Watchdog/bootchecker reboots)..."
-    setprop persist.sys.disable_rescue true 2>/dev/null || true
+    echo "==> [full] True OneOS takeover: stopping One UI zygote (0% Android UI, Rescue Party untouched)..."
     setprop ctl.stop bootchecker 2>/dev/null || true
     setprop ctl.stop zygote 2>/dev/null || true
     [ -n "\$(getprop init.svc.zygote_secondary)" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
@@ -228,11 +224,13 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     sleep 0.5
     kill -9 \$(pidof system_server 2>/dev/null || true) 2>/dev/null || true
     kill -9 \$(pidof zygote64 2>/dev/null || true) 2>/dev/null || true
-    # Hold /dev/watchdog open on a persistent fd (avoids arming/disarming 30x/min),
-    # send keepalive pings every 2 s, and emit magic-close "V" cleanly on SIGTERM/EXIT.
+    # Keep zygote stopped while DarwinKMS is active. Hardware /dev/watchdog is NOT armed
+    # by default (so a killed shell can never trigger a SoC reset); set ONEOS_WATCHDOG_FEED=1
+    # only on devices whose bootloader arms /dev/watchdog without a native watchdogd.
     (
+        echo -1000 > /proc/\$\$/oom_score_adj 2>/dev/null || true
         WD_OPEN=0
-        if [ -c /dev/watchdog ] && exec 3>/dev/watchdog 2>/dev/null; then
+        if [ "\${WATCHDOG_FEED}" = "1" ] && [ -c /dev/watchdog ] && exec 3>/dev/watchdog 2>/dev/null; then
             WD_OPEN=1
             trap '[ "\$WD_OPEN" = 1 ] && printf V >&3 2>/dev/null; exec 3>&- 2>/dev/null; exit 0' INT TERM EXIT
         fi
@@ -243,54 +241,71 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
         done
     ) >/dev/null 2>&1 &
     WDOG_PID=\$!
-    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
-    # Release Samsung SSRM screen-off clamp with OneOS 78C/68C balanced thermal guard:
-    # 80% nominal clocks (~2.82/3.58 GHz + full GPU pwrlevel 0) under 78 C,
-    # 60% clocks + GPU pwrlevel 3 above 78 C, releasing back to 80% below 68 C.
+    # In --mode full, system_server (and Samsung SSRM) are stopped, while Linux kernel/AOP
+    # hardware thermal protection (tsens, thermal-engine, BCL) stays active. Release SSRM's
+    # stale screen-off clamp and run a 0.5 s stepped CPU/GPU + battery thermal guard:
+    #   normal  : 80% CPU clocks + GPU pwrlevel 0
+    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (CPU/GPU >= 70 C or battery >= 41 C)
+    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (CPU/GPU >= 76 C or battery >= 43 C)
+    #   release : back to normal below 64 C CPU/GPU and 39 C battery
     [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
     (
+        echo -1000 > /proc/\$\$/oom_score_adj 2>/dev/null || true
         P0="/sys/devices/system/cpu/cpufreq/policy0"
         P6="/sys/devices/system/cpu/cpufreq/policy6"
         MAX0="\$(cat "\$P0/cpuinfo_max_freq" 2>/dev/null || echo 0)"
         MAX6="\$(cat "\$P6/cpuinfo_max_freq" 2>/dev/null || echo 0)"
-        NOM0=\$((MAX0 * 80 / 100))
-        NOM6=\$((MAX6 * 80 / 100))
-        CAP0=\$((MAX0 * 60 / 100))
-        CAP6=\$((MAX6 * 60 / 100))
-        CAPPED=0
+        NOM0=\$((MAX0 * 80 / 100)); NOM6=\$((MAX6 * 80 / 100))
+        MID0=\$((MAX0 * 70 / 100)); MID6=\$((MAX6 * 70 / 100))
+        LOW0=\$((MAX0 * 55 / 100)); LOW6=\$((MAX6 * 55 / 100))
+        LEVEL=-1
         while true; do
             maxt=0
             for z in /sys/class/thermal/thermal_zone*; do
                 case "\$(cat "\$z/type" 2>/dev/null)" in
-                    cpu-0-*|cpu-1-*|cpuss-*)
+                    cpu-0-*|cpu-1-*|cpuss-*|gpuss-*)
                         t="\$(cat "\$z/temp" 2>/dev/null || echo 0)"
                         case "\$t" in ''|*[!0-9]*) t=0 ;; esac
                         [ "\$t" -gt "\$maxt" ] && maxt="\$t"
                         ;;
                 esac
             done
-            [ -w "\${CFL}" ] && [ "\$(cat "\${CFL}" 2>/dev/null)" != -1 ] && echo -1 > "\${CFL}" 2>/dev/null || true
-            if [ "\$maxt" -ge 78000 ]; then
-                [ "\$CAP0" -gt 0 ] && echo "\$CAP0" > "\$P0/scaling_max_freq" 2>/dev/null || true
-                [ "\$CAP6" -gt 0 ] && echo "\$CAP6" > "\$P6/scaling_max_freq" 2>/dev/null || true
-                [ -w "\${KGSL_PWR}" ] && echo 3 > "\${KGSL_PWR}" 2>/dev/null || true
-                CAPPED=1
-            elif [ "\$maxt" -le 68000 ] || [ "\$CAPPED" = 0 ]; then
-                [ "\$NOM0" -gt 0 ] && echo "\$NOM0" > "\$P0/scaling_max_freq" 2>/dev/null || true
-                [ "\$NOM6" -gt 0 ] && echo "\$NOM6" > "\$P6/scaling_max_freq" 2>/dev/null || true
-                [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
-                CAPPED=0
+            batt="\$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
+            case "\$batt" in ''|*[!0-9]*) batt=0 ;; esac
+            want="\$LEVEL"
+            if [ "\$maxt" -ge 76000 ] || [ "\$batt" -ge 430 ]; then
+                want=2
+            elif [ "\$maxt" -ge 70000 ] || [ "\$batt" -ge 410 ]; then
+                [ "\$LEVEL" -lt 1 ] && want=1
+            elif [ "\$maxt" -le 64000 ] && [ "\$batt" -le 390 ]; then
+                want=0
+            elif [ "\$LEVEL" -lt 0 ]; then
+                want=0
             fi
-            sleep 2
+            if [ "\$want" != "\$LEVEL" ]; then
+                if [ "\$want" = 2 ]; then
+                    [ "\$LOW0" -gt 0 ] && echo "\$LOW0" > "\$P0/scaling_max_freq" 2>/dev/null || true
+                    [ "\$LOW6" -gt 0 ] && echo "\$LOW6" > "\$P6/scaling_max_freq" 2>/dev/null || true
+                    [ -w "\${KGSL_PWR}" ] && echo 4 > "\${KGSL_PWR}" 2>/dev/null || true
+                elif [ "\$want" = 1 ]; then
+                    [ "\$MID0" -gt 0 ] && echo "\$MID0" > "\$P0/scaling_max_freq" 2>/dev/null || true
+                    [ "\$MID6" -gt 0 ] && echo "\$MID6" > "\$P6/scaling_max_freq" 2>/dev/null || true
+                    [ -w "\${KGSL_PWR}" ] && echo 2 > "\${KGSL_PWR}" 2>/dev/null || true
+                else
+                    [ "\$NOM0" -gt 0 ] && echo "\$NOM0" > "\$P0/scaling_max_freq" 2>/dev/null || true
+                    [ "\$NOM6" -gt 0 ] && echo "\$NOM6" > "\$P6/scaling_max_freq" 2>/dev/null || true
+                    [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
+                fi
+                LEVEL="\$want"
+            fi
+            sleep 0.5
         done
     ) >/dev/null 2>&1 &
     THERMAL_PID=\$!
 fi
 
 echo "==> Pausing SurfaceFlinger + \${COMPOSER_SVC:-none} for direct DRM/KMS..."
-setprop persist.sys.disable_rescue true 2>/dev/null || true
 setprop ctl.stop bootchecker 2>/dev/null || true
 setprop ctl.stop surfaceflinger
 n=0

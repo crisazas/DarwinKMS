@@ -21,11 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check shell syntax
+      - name: Check shell syntax and static analysis
         run: |
           bash -n oneos/build.sh
           bash -n oneos/scripts/oneos-ios-switch.sh
           bash -n oneos/turnip/build-turnip-android.sh
+          shellcheck -S error oneos/build.sh oneos/scripts/oneos-ios-switch.sh oneos/turnip/build-turnip-android.sh
 
       - name: Ensure Android NDK 29
         run: |

@@ -8,13 +8,9 @@
 # a key made for the run signs it; a tag will not be released that way.
 name: APK
 
+# Note: Upstream's APK job requires a self-hosted `xcode-27` macOS runner, which is not
+# available on GitHub-hosted runners in this fork. Kept as manual workflow_dispatch only.
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/ISSUE_TEMPLATE/**']
-  pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/ISSUE_TEMPLATE/**']
   workflow_dispatch:
 
 concurrency:
