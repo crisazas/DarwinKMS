@@ -29,6 +29,7 @@ Available modes for `oneos/scripts/oneos-ios-switch.sh`:
 
 ## Known Limitations
 
+- **No hardware peripherals or connectivity:** No **Internet / Wi-Fi / cellular data**, no **cameras**, no **Bluetooth**, no **GPS/location**, no **telephony/baseband**, and no **biometrics (Face ID / Touch ID)** or encrypted App Store downloads.
 - **Home gesture & AssistiveTouch Home (in progress):** Control Center (top-right swipe), Back (left-edge swipe), and Lock Screen unlock (bottom swipe) work, but swiping up from the bottom bar inside an app (and AssistiveTouch → Home) can fail to return to the Home Screen when `SpringBoard` gets wedged in a workspace transition. Under investigation.
 - **No speaker audio yet in OneOS DRM mode:** `ikernel` exposes PCM audio on `127.0.0.1:27043` (`'IDAU'`, 48 kHz stereo 16-bit), but a standalone native AAudio bridge daemon is not yet included under `oneos/`.
 - **`Settings > General > About` hangs:** Synchronous XPC calls wait on baseband/activation daemons (`CommCenter`, `mobileactivationd`) disabled by `fwprep`.
