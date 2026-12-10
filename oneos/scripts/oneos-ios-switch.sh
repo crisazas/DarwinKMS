@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# OneOS iDroid Switcher for Samsung Galaxy S25 (SM-S931B, Snapdragon 8 Elite / Adreno 830):
+#   1. Pushes OneOS binaries & Turnip KGSL driver (--push)
+#   2. Launches gpu-host isolated inside a private mount namespace with Mesa Turnip 26.3.1
+#      (One UI's global /vendor/lib64/hw/vulkan.adreno.so is never modified!)
+#   3. Launches ikernel with real Adreno 830 GPU (--gpu @idroid-gpu --refresh 120)
+#   4. Pauses One UI display (--mode fast|freeze|full) and attaches oneos-ios-drm to /dev/dri/card0
+#   5. Hold Vol+ + Vol- for 1.5 s (or Ctrl+C) to return cleanly to One UI.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+STAGE="/data/local/tmp/oneos-ios"
+IDROID_DIR="/data/local/tmp/idroid"
+GPU_DIR="/data/local/tmp/idroid-gpu"
+MODE="${ONEOS_IOS_MODE:-freeze}"   # fast | freeze | full
+RES="${ONEOS_IOS_RES:-1080x2340}"
+HZ="${ONEOS_IOS_HZ:-120}"
+PUSH=0
+KEEP_RUNNING=0
+
+usage() {
+    cat <<'EOF'
+Usage: oneos/scripts/oneos-ios-switch.sh [options]
+
+Options:
+  --push                    Push OneOS binaries, ikernel & Turnip to S25 before starting
+  --mode fast|freeze|full   One UI background handling (default: freeze)
+  --fast | --freeze | --full
+  --res WxH                 gpu-host display mode (default: 1080x2340)
+  --hz N                    iOS panel refresh rate (default: 120)
+  --keep-running            Leave iOS running in background when returning to One UI
+  -h, --help                Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --push) PUSH=1; shift ;;
+        --mode) MODE="${2:-freeze}"; shift 2 ;;
+        --fast) MODE="fast"; shift ;;
+        --freeze) MODE="freeze"; shift ;;
+        --full) MODE="full"; shift ;;
+        --res) RES="${2:-1080x2340}"; shift 2 ;;
+        --hz) HZ="${2:-120}"; shift 2 ;;
+        --keep-running) KEEP_RUNNING=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ "${PUSH}" = "1" ]; then
+    adb shell "mkdir -p ${STAGE}/bin ${GPU_DIR}/turnip"
+    adb push "${REPO_ROOT}/build/oneos/bin/oneos-turnip-exec" "${STAGE}/bin/" >/dev/null
+    adb push "${REPO_ROOT}/build/oneos/bin/display-relay" "${STAGE}/bin/" >/dev/null
+    adb push "${REPO_ROOT}/build/oneos/bin/oneos-ios-drm" "${STAGE}/bin/" >/dev/null
+    if [ -f "${REPO_ROOT}/build/oneos/bin/gpu-host" ]; then
+        adb push "${REPO_ROOT}/build/oneos/bin/gpu-host" "${GPU_DIR}/bin/gpu-host" >/dev/null
+        adb shell "chmod +x ${GPU_DIR}/bin/gpu-host"
+    fi
+    adb push "${REPO_ROOT}/build/android/ikernel" "${IDROID_DIR}/ikernel" >/dev/null
+    if [ -f "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" ]; then
+        adb push "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" "${GPU_DIR}/turnip/libvulkan_freedreno.so" >/dev/null
+    elif [ -f "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" ]; then
+        adb push "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" "${GPU_DIR}/turnip/libvulkan_freedreno.so" >/dev/null
+    fi
+    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/display-relay ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
+    adb shell "chcon u:object_r:same_process_hal_file:s0 ${GPU_DIR}/turnip/libvulkan_freedreno.so 2>/dev/null || true"
+fi
+
+echo "==> Switching S25 display to OneOS iDroid (mode=${MODE}, ${RES}@${HZ}Hz, Turnip KGSL; hold Vol+ + Vol- 1.5s to return to One UI)..."
+adb shell su -c sh <<EOF
+set -e
+SWITCH_MODE="${MODE}"
+KEEP_RUNNING="${KEEP_RUNNING}"
+STAGE="${STAGE}"
+IDROID_DIR="${IDROID_DIR}"
+GPU_DIR="${GPU_DIR}"
+FROZEN_PIDS=""
+STOPPED_ZYGOTE=0
+OLD_CPU_LIMIT=""
+OLD_GPU_PWR=""
+THERMAL_PID=""
+WDOG_PID=""
+CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+KGSL_PWR="/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel"
+
+COMPOSER_SVC=""
+for c in vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
+    [ -n "\$(getprop init.svc.\$c)" ] && { COMPOSER_SVC="\$c"; break; }
+done
+[ -n "\${COMPOSER_SVC}" ] || COMPOSER_SVC="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer' || true)"
+
+kill_idroid() {
+    for _pass in 1 2 3; do
+        ps -A -o PID,ARGS | awk '/ikernel --root|\/gpu-host|\/display-relay|\/oneos-ios-drm/ && !/awk/ {print \$1}' | xargs -r kill -9 2>/dev/null || true
+        sleep 0.15
+    done
+}
+
+restore_oneui() {
+    echo "==> Restoring One UI (mode=\${SWITCH_MODE})..."
+    [ -n "\${THERMAL_PID}" ] && kill -9 "\${THERMAL_PID}" 2>/dev/null || true
+    [ -n "\${WDOG_PID}" ] && kill -9 "\${WDOG_PID}" 2>/dev/null || true
+    # Disarm Samsung softdog cleanly with magic-close "V" before restarting One UI
+    printf V > /dev/watchdog 2>/dev/null || true
+    [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+    if [ "\${KEEP_RUNNING}" != "1" ]; then
+        kill_idroid
+    fi
+    [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
+    [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        cat "\$p/cpuinfo_max_freq" > "\$p/scaling_max_freq" 2>/dev/null || true
+    done
+    [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
+    sleep 0.3
+    setprop ctl.start surfaceflinger 2>/dev/null || true
+    if [ "\${STOPPED_ZYGOTE}" = "1" ]; then
+        sleep 0.3
+        setprop ctl.start zygote 2>/dev/null || true
+        [ -n "\$(getprop init.svc.zygote_secondary)" ] && setprop ctl.start zygote_secondary 2>/dev/null || true
+    fi
+    if [ -n "\${FROZEN_PIDS}" ]; then
+        kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
+    fi
+    echo "==> Returned to One UI cleanly."
+}
+trap restore_oneui EXIT INT TERM HUP
+
+# Start gpu-host (isolated Turnip KGSL mount namespace) + ikernel if not already running
+if ! pgrep -x gpu-host >/dev/null 2>&1; then
+    kill_idroid
+    sleep 0.5
+    cd "\${GPU_DIR}"
+    rm -f host.log
+    (ONEOS_LINEAR_DISPLAY=1 HOME="\${GPU_DIR}" TMPDIR="\${GPU_DIR}/tmp" LD_LIBRARY_PATH="\${GPU_DIR}/lib" \
+        setsid "\${STAGE}/bin/oneos-turnip-exec" "\${GPU_DIR}/turnip/libvulkan_freedreno.so" \
+        ./bin/gpu-host -v --display "\${STAGE}/bin/display-relay" --mode "${RES}" @idroid-gpu \
+        > host.log 2>&1 < /dev/null & echo \$! > host.pid)
+    i=0
+    until grep -q "listening on" host.log 2>/dev/null || [ \$i -ge 100 ]; do
+        sleep 0.1; i=\$((i + 1))
+    done
+    grep -q "listening on" host.log || { echo "ERROR: gpu-host failed to start:"; tail -n 20 host.log; exit 1; }
+fi
+
+if ! pgrep -x ikernel >/dev/null 2>&1; then
+    cd "\${IDROID_DIR}"
+    rm -f boot.log
+    (setsid ./ikernel --root root --gpu @idroid-gpu --gpu-not cameracaptured \
+        --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 \
+        --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 \
+        --guest-env CA_DISABLE_COMPUTE_BLUR=1 \
+        --refresh "${HZ}" --log frames /sbin/launchd > boot.log 2>&1 < /dev/null &)
+fi
+
+if [ "\${SWITCH_MODE}" = "freeze" ]; then
+    am kill-all 2>/dev/null || true
+    FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
+        NR==1 { next }
+        \$3 ~ /(ikernel|gpu-host|display-relay|oneos-ios-drm|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
+        \$2 ~ /^u0_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" { printf "%s ", \$1 }
+    ')"
+    [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+elif [ "\${SWITCH_MODE}" = "full" ]; then
+    echo "==> [full] True OneOS takeover: stopping One UI zygote + arming /dev/watchdog feeder (0% Android UI, 0 Watchdog/bootchecker reboots)..."
+    setprop persist.sys.disable_rescue true 2>/dev/null || true
+    setprop ctl.stop bootchecker 2>/dev/null || true
+    setprop ctl.stop zygote 2>/dev/null || true
+    [ -n "\$(getprop init.svc.zygote_secondary)" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
+    STOPPED_ZYGOTE=1
+    sleep 0.5
+    kill -9 \$(pidof system_server 2>/dev/null || true) 2>/dev/null || true
+    kill -9 \$(pidof zygote64 2>/dev/null || true) 2>/dev/null || true
+    # Disarm & feed Samsung's 100s WatchdogSoftdog ("V" = ping + magic-close) and keep zygote stopped
+    (
+        while true; do
+            printf V > /dev/watchdog 2>/dev/null || true
+            [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+            [ "\$(getprop init.svc.zygote 2>/dev/null)" = "running" ] && setprop ctl.stop zygote 2>/dev/null || true
+            sleep 2
+        done
+    ) >/dev/null 2>&1 &
+    WDOG_PID=\$!
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+    # Release Samsung SSRM screen-off clamp with OneOS 78C/68C balanced thermal guard:
+    # 80% nominal clocks (~2.82/3.58 GHz + full GPU pwrlevel 0) under 78 C,
+    # 60% clocks + GPU pwrlevel 3 above 78 C, releasing back to 80% below 68 C.
+    if [ -w "\${CFL}" ]; then
+        OLD_CPU_LIMIT="\$(cat "\${CFL}" 2>/dev/null || true)"
+        echo -1 > "\${CFL}" 2>/dev/null || true
+    fi
+    if [ -w "\${KGSL_PWR}" ]; then
+        OLD_GPU_PWR="\$(cat "\${KGSL_PWR}" 2>/dev/null || true)"
+        echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
+    fi
+    (
+        P0="/sys/devices/system/cpu/cpufreq/policy0"
+        P6="/sys/devices/system/cpu/cpufreq/policy6"
+        MAX0="\$(cat "\$P0/cpuinfo_max_freq" 2>/dev/null || echo 0)"
+        MAX6="\$(cat "\$P6/cpuinfo_max_freq" 2>/dev/null || echo 0)"
+        NOM0=\$((MAX0 * 80 / 100))
+        NOM6=\$((MAX6 * 80 / 100))
+        CAP0=\$((MAX0 * 60 / 100))
+        CAP6=\$((MAX6 * 60 / 100))
+        CAPPED=0
+        while true; do
+            maxt=0
+            for z in /sys/class/thermal/thermal_zone*; do
+                case "\$(cat "\$z/type" 2>/dev/null)" in
+                    cpu-0-*|cpu-1-*|cpuss-*)
+                        t="\$(cat "\$z/temp" 2>/dev/null || echo 0)"
+                        case "\$t" in ''|*[!0-9]*) t=0 ;; esac
+                        [ "\$t" -gt "\$maxt" ] && maxt="\$t"
+                        ;;
+                esac
+            done
+            [ -w "\${CFL}" ] && [ "\$(cat "\${CFL}" 2>/dev/null)" != -1 ] && echo -1 > "\${CFL}" 2>/dev/null || true
+            if [ "\$maxt" -ge 78000 ]; then
+                [ "\$CAP0" -gt 0 ] && echo "\$CAP0" > "\$P0/scaling_max_freq" 2>/dev/null || true
+                [ "\$CAP6" -gt 0 ] && echo "\$CAP6" > "\$P6/scaling_max_freq" 2>/dev/null || true
+                [ -w "\${KGSL_PWR}" ] && echo 3 > "\${KGSL_PWR}" 2>/dev/null || true
+                CAPPED=1
+            elif [ "\$maxt" -le 68000 ] || [ "\$CAPPED" = 0 ]; then
+                [ "\$NOM0" -gt 0 ] && echo "\$NOM0" > "\$P0/scaling_max_freq" 2>/dev/null || true
+                [ "\$NOM6" -gt 0 ] && echo "\$NOM6" > "\$P6/scaling_max_freq" 2>/dev/null || true
+                [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
+                CAPPED=0
+            fi
+            sleep 2
+        done
+    ) >/dev/null 2>&1 &
+    THERMAL_PID=\$!
+fi
+
+echo "==> Pausing SurfaceFlinger + \${COMPOSER_SVC:-none} for direct DRM/KMS..."
+setprop persist.sys.disable_rescue true 2>/dev/null || true
+setprop ctl.stop bootchecker 2>/dev/null || true
+setprop ctl.stop surfaceflinger
+n=0
+while [ "\$n" -lt 25 ] && pidof surfaceflinger >/dev/null 2>&1; do
+    kill -9 \$(pidof surfaceflinger 2>/dev/null || true) 2>/dev/null || true
+    n=\$((n + 1)); sleep 0.1
+done
+if [ -n "\${COMPOSER_SVC}" ]; then
+    setprop ctl.stop "\${COMPOSER_SVC}"
+    n=0
+    while [ "\$n" -lt 30 ] && [ "\$(getprop init.svc.\${COMPOSER_SVC})" != "stopped" ]; do
+        n=\$((n + 1)); sleep 0.1
+    done
+fi
+
+[ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
+
+"\${STAGE}/bin/oneos-ios-drm" --drm /dev/dri/card0 --port 27042
+EOF

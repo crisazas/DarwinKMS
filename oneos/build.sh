@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Reproducible from-source build for OneOS iDroid native binaries on Android arm64:
+#   - build/oneos/bin/oneos-turnip-exec   (private mount-namespace Turnip HAL injector)
+#   - build/oneos/bin/oneos-ios-drm       (zero-copy DRM/KMS + evdev multitouch bridge)
+#   - build/oneos/bin/display-relay       (upstream iDroid display link relay)
+#   - build/android/ikernel               (iDroid XNU userspace kernel)
+#   - build/turnip-android/libvulkan_freedreno.so (with --turnip, or if missing)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+NDK="${ANDROID_NDK:-${HOME}/Android/Sdk/ndk/29.0.14206865}"
+[ -d "${NDK}" ] || NDK="${HOME}/dev/env/android-sdk/ndk/29.0.14206865"
+NDK_BIN="$(echo "${NDK}"/toolchains/llvm/prebuilt/*/bin)"
+CC="${NDK_BIN}/aarch64-linux-android33-clang"
+[ -x "${CC}" ] || { echo "ERROR: Android NDK 29 not found at ${NDK}" >&2; exit 1; }
+
+OUT="${REPO_ROOT}/build/oneos/bin"
+mkdir -p "${OUT}"
+
+BUILD_TURNIP=0
+BUILD_IKERNEL=1
+for arg in "$@"; do
+    case "${arg}" in
+        --turnip) BUILD_TURNIP=1 ;;
+        --no-ikernel) BUILD_IKERNEL=0 ;;
+        *) echo "Usage: oneos/build.sh [--turnip] [--no-ikernel]" >&2; exit 2 ;;
+    esac
+done
+
+echo "==> Building oneos-turnip-exec..."
+"${CC}" -O2 -Wall -Wextra -Werror -static \
+    "${SCRIPT_DIR}/src/oneos-turnip-exec.c" -o "${OUT}/oneos-turnip-exec"
+
+echo "==> Building display-relay..."
+"${CC}" -O2 -Wall -Wextra -Werror \
+    "${REPO_ROOT}/tools/display-relay.c" -o "${OUT}/display-relay"
+
+echo "==> Building oneos-ios-drm..."
+"${CC}" -O2 -Wall -Wextra -Wno-unused-parameter \
+    "${SCRIPT_DIR}/src/oneos-ios-drm.c" -landroid -lnativewindow -o "${OUT}/oneos-ios-drm"
+
+RVG="${REPO_ROOT}/work/src/reims-vgpu"
+CXX="${NDK_BIN}/aarch64-linux-android33-clang++"
+RVG_LIB_DIR=""
+if [ -f "${REPO_ROOT}/build/gpu/dist/lib/libreims_vgpu.so" ]; then
+    RVG_LIB_DIR="${REPO_ROOT}/build/gpu/dist/lib"
+elif [ -f "${REPO_ROOT}/build/from-apk/lib/arm64-v8a/libreims_vgpu.so" ]; then
+    RVG_LIB_DIR="${REPO_ROOT}/build/from-apk/lib/arm64-v8a"
+fi
+if [ -d "${RVG}" ] && [ -n "${RVG_LIB_DIR}" ]; then
+    echo "==> Building gpu-host (with ONEOS_LINEAR_DISPLAY support)..."
+    "${CXX}" -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+        -I "${RVG}/crates/reims-vgpu-c/include" \
+        -I "${RVG}/crates/reims-vgpu-graphics/include" \
+        -I "${RVG}/guest/kext/src" \
+        -I "${REPO_ROOT}/kernel" \
+        "${REPO_ROOT}/gpu/host/gpu-host.cpp" -o "${OUT}/gpu-host" \
+        -L "${RVG_LIB_DIR}" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
+        -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
+fi
+
+if [ "${BUILD_IKERNEL}" = "1" ]; then
+    echo "==> Building ikernel..."
+    ANDROID_NDK="${NDK}" sh "${REPO_ROOT}/scripts/build.sh"
+fi
+
+if [ "${BUILD_TURNIP}" = "1" ] || [ ! -f "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" ]; then
+    echo "==> Building Mesa 26.3.1 Turnip KGSL (Android arm64)..."
+    ANDROID_NDK="${NDK}" bash "${SCRIPT_DIR}/turnip/build-turnip-android.sh"
+fi
+
+echo "==> OneOS iDroid build complete:"
+ls -lh "${OUT}/oneos-turnip-exec" "${OUT}/display-relay" "${OUT}/oneos-ios-drm" \
+    "${REPO_ROOT}/build/android/ikernel" \
+    "${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so" 2>/dev/null || true
