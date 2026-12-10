@@ -20,6 +20,7 @@ GPU_DIR="/data/local/tmp/idroid-gpu"
 MODE="${MACOS_SWITCH_MODE:-full}"   # full (recommended) | fast | freeze
 RES="${MACOS_RES:-1080x2340}"
 PPI="${MACOS_PPI:-416}"
+TOUCH_ROTATE="${MACOS_TOUCH_ROTATE:-270}"
 PANEL_PORT="${MACOS_PANEL_PORT:-27045}"
 PUSH=0
 KEEP_RUNNING=0
@@ -36,6 +37,7 @@ Options:
   --full | --fast | --freeze
   --res WxH                 Panel resolution (default: 1080x2340)
   --ppi N                   Panel PPI (default: 416)
+  --touch-rotate DEG        Touch-as-trackpad rotation: 0|90|180|270 (default: 270 landscape)
   --port N                  Panel link port (default: 27045)
   --keep-running            Leave macOS running in background when returning to One UI
   -h, --help                Show this help
@@ -51,6 +53,7 @@ while [ $# -gt 0 ]; do
         --full) MODE="full"; shift ;;
         --res) RES="${2:-1080x2340}"; shift 2 ;;
         --ppi) PPI="${2:-416}"; shift 2 ;;
+        --touch-rotate) TOUCH_ROTATE="${2:-270}"; shift 2 ;;
         --port) PANEL_PORT="${2:-27045}"; shift 2 ;;
         --keep-running) KEEP_RUNNING=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -82,6 +85,7 @@ MACOS_DIR="${MACOS_DIR}"
 GPU_DIR="${GPU_DIR}"
 RES="${RES}"
 PPI="${PPI}"
+TOUCH_ROTATE="${TOUCH_ROTATE}"
 PANEL_PORT="${PANEL_PORT}"
 FROZEN_PIDS=""
 STOPPED_ZYGOTE=0
@@ -196,6 +200,7 @@ if [ -z "\$(macos_ikernel_pids)" ]; then
         --gpu @macos-gpu \
         --panel-port "\${PANEL_PORT}" \
         --panel "\${RES}@\${PPI}" \
+        --touch-rotate "\${TOUCH_ROTATE}" \
         /sbin/launchd > "\${MACOS_DIR}/boot.log" 2>&1 < /dev/null &)
 fi
 

@@ -583,12 +583,18 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				{"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")},
 				{"IOMFBDisplayExternal", vBool(false)},
+				{"IOMFBSupportsRotation", vBool(true)},
+				{"IOMFBNumLayers", vDict{
+					{"MaxNumLayers", vU32(1)},
+					{"FullFrameRequired", vBool(true)},
+				}},
+				{"IOFBTransform", vU32(3)},
 				{"IOMFBUUID", vStr("00000000-0000-0000-0000-000000000001")},
 				{"DisplayContainerID", vStr("00000000-0000-0000-0000-000000000001")},
 				{"IOMFBDisplayRefresh", vU32(60)},
 				{"Transport", vDict{
-					{"Downstream", vStr("Embedded")},
-					{"Upstream", vStr("Embedded")},
+					{"Downstream", vStr("DisplayPort")},
+					{"Upstream", vStr("DisplayPort")},
 				}},
 				{"DisplayAttributes", vDict{
 					{"ProductAttributes", vDict{

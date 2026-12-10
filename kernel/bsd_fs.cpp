@@ -65,12 +65,15 @@ const Mount kMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
-// macOS SSV mounts: distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
+// macOS mounts: single writable APFS root "/" so firmlinked trees (/Users, /Library,
+// /private, /Applications) match statfs.f_mntonname and F_GETPATH_NOFIRMLINK without
+// split-volume firmlink mismatches; auxiliary volumes carry MNT_DONTBROWSE (0x100000).
+// Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
 const Mount kMacMounts[] = {
-    {"/", "apfs", "com.apple.os.update-0000000000000000@/dev/disk0s1s1", 0x1 | 0x1000 | 0x4000 | 0x8000 | 0x800000 | 0x40000000, 0x1000001},
+    {"/", "apfs", "/dev/disk0s1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
-    {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
-    {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000003},
+    {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002},
+    {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
@@ -94,14 +97,6 @@ const Mount& mount_of(const char* guest) {
     if (n > best_len && strncmp(guest, m.on, n) == 0 && (guest[n] == 0 || guest[n] == '/')) {
       best = &m;
       best_len = n;
-    }
-  }
-  // On macOS, firmlinked RW trees (/private, /Users, /Library, /Applications) live on Data.
-  if (loader::is_macos() && best == &ms[0]) {
-    static const char* const kDataPrefixes[] = {"/private", "/Users", "/Library", "/Applications", "/tmp", "/var"};
-    for (const char* p : kDataPrefixes) {
-      size_t n = strlen(p);
-      if (strncmp(guest, p, n) == 0 && (guest[n] == 0 || guest[n] == '/')) return ms[2];
     }
   }
   return *best;
@@ -396,6 +391,27 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     st.st_ino = 2;
   else
     record_inode_path(mnt.fsid, st.st_ino, guest_path);
+  uint64_t parent_ino = vol_root ? 1 : 2;
+  if (!vol_root && (rc & (0x80u | 0x4000000u))) {
+    const char* slash = strrchr(guest_path, '/');
+    if (slash && slash > guest_path) {
+      char pg[path::kMax], ph[path::kMax];
+      size_t plen = static_cast<size_t>(slash - guest_path);
+      if (plen < sizeof pg) {
+        memcpy(pg, guest_path, plen);
+        pg[plen] = 0;
+        if (strcmp(pg, mnt.on) == 0) {
+          parent_ino = 2;
+        } else if (path::resolve(pg, true, ph) == 0) {
+          struct stat pst{};
+          if (stat(ph, &pst) == 0) {
+            parent_ino = pst.st_ino;
+            record_inode_path(mnt.fsid, parent_ino, pg);
+          }
+        }
+      }
+    }
+  }
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
@@ -406,7 +422,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
-      case 0x80: o.put64(vol_root ? 1 : 2); break;
+      case 0x80: o.put64(parent_ino); break;
       case 0x100: o.put32(0); break;
       case 0x200: ts(st.st_ctim); break;
       case 0x400: ts(st.st_mtim); break;
@@ -423,7 +439,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
-      case 0x4000000: o.put64(vol_root ? 1 : 2); break;
+      case 0x4000000: o.put64(parent_ino); break;
       case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
@@ -455,17 +471,23 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x80: o.put32(1 << 20); break;
         case 0x100: case 0x200: case 0x400: case 0x800: o.put32(0); break;
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
-        case 0x2000: o.ref("Data", 5); break;
+        case 0x2000: {
+          const char* vn = (loader::is_macos() && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
+          o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
+          break;
+        }
         case 0x4000: o.put32(mnt.flags); break;
         case 0x8000: o.ref(mnt.from, static_cast<uint32_t>(strlen(mnt.from) + 1)); break;
         case 0x10000: o.put64(0); break;
         case 0x20000: {
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
-          // sensitive and preserving, fast statfs, 2TB, hidden files, path from id,
-          // decmpfs, 64-bit ids; getattrlist, readdirattr, renames, locks, xattrs, clone.
-          uint32_t caps[8] = {0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 |
-                                  0x10000 | 0x20000,
+          // sensitive and preserving, fast statfs, 2TB, hidden files, decmpfs, 64-bit ids.
+          // Omit VOL_CAP_FMT_PATH_FROM_ID (0x4000) on macOS where ATTR_CMN_PARENTID returns 2
+          // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
+          const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
+                                    0x2000 | (loader::is_macos() ? 0u : 0x4000u) | 0x10000 | 0x20000;
+          uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
@@ -504,7 +526,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put32(n);
           break;
         }
-        case 0x4: o.put32(0); break;
+        case 0x4: o.put32(vol_root ? 1 : 0); break;
         case 0x8: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
         case 0x10: o.put32(4096); break;
         case 0x20: o.put64(static_cast<uint64_t>(st.st_size)); break;
@@ -528,7 +550,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   uint32_t total = o.var;
-  if (o.overflow && !(options & 0x8 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
+  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
   return Sys::ok();
 }

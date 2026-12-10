@@ -39,6 +39,7 @@ namespace idroid::iokit {
 uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
+int g_touch_rotate = 0;
 
 namespace {
 
@@ -2304,8 +2305,19 @@ void input_from_host(const hostlink::Input& in) {
       } else if (!g_trackpad.down || g_trackpad.source != in.source) {
         return;
       } else if (in.b == 1) {
-        const double dx = static_cast<double>(cx - g_trackpad.last_x) * kPanelWidth * 0.65;
-        const double dy = static_cast<double>(cy - g_trackpad.last_y) * kPanelHeight * 0.65;
+        const double raw_dx = static_cast<double>(cx - g_trackpad.last_x) * kPanelWidth;
+        const double raw_dy = static_cast<double>(cy - g_trackpad.last_y) * kPanelHeight;
+        double dx = raw_dx * 0.85, dy = raw_dy * 0.85;
+        if (g_touch_rotate == 90) {
+          dx = -raw_dy * 0.85;
+          dy = raw_dx * 0.85;
+        } else if (g_touch_rotate == 180) {
+          dx = -raw_dx * 0.85;
+          dy = -raw_dy * 0.85;
+        } else if (g_touch_rotate == 270) {
+          dx = raw_dy * 0.85;
+          dy = -raw_dx * 0.85;
+        }
         const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
         const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
         if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
@@ -3122,6 +3134,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
               const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
+              if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
+                logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
+                     l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
+                     (unsigned long)lay.bytes_per_row);
+              }
               iosurface::unhold(ids[l]);
               if (!full) continue;
             }

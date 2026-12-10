@@ -1188,12 +1188,58 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
     case B_ioctl: {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
-      if (static_cast<uint32_t>(a[1]) == 0x40487413u)
-        return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
-      if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
-        return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
+      const uint32_t req = static_cast<uint32_t>(a[1]);
+      const int fd = static_cast<int>(a[0]);
+      if (req == 0x40487413u) {  // TIOCGETA
+        if (!isatty(fd)) return Sys::fail(d::ENOTTY_);
+        if (a[2]) {
+          // Darwin 64-bit struct termios (72 bytes): 4x u64 flags, 20x cc, 4B pad, 2x u64 speeds.
+          uint8_t t[72] = {};
+          uint64_t f[4] = {0x302 /*ICRNL|IXON*/, 0x3 /*OPOST|ONLCR*/, 0x4b00 /*CREAD|CS8*/,
+                           0x5cb /*ECHO|ICANON|ISIG|IEXTEN*/};
+          memcpy(t, f, 32);
+          t[32 + 0] = 4;    // VEOF
+          t[32 + 3] = 0x7f; // VERASE
+          t[32 + 5] = 0x15; // VKILL
+          t[32 + 8] = 3;    // VINTR
+          t[32 + 9] = 0x1c; // VQUIT
+          t[32 + 10] = 0x1a;// VSUSP
+          t[32 + 16] = 1;   // VMIN
+          uint64_t sp[2] = {38400, 38400};
+          memcpy(t + 56, sp, 16);
+          memcpy(gp<void>(a[2]), t, sizeof t);
+        }
+        return Sys::ok();
       }
-      switch (static_cast<uint32_t>(a[1])) {
+      if (req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)  // TIOCSETA / W / F
+        return isatty(fd) ? Sys::ok() : Sys::fail(d::ENOTTY_);
+      if (req == 0x40087468u)  // TIOCGWINSZ
+        return host(ioctl(fd, 0x5413, gp<void>(a[2])));
+      if (req == 0x80087467u)  // TIOCSWINSZ
+        return host(ioctl(fd, 0x5414, gp<void>(a[2])));
+      if (req == 0x20007454u)  // TIOCPTYGRANT
+        return Sys::ok();
+      if (req == 0x20007452u) {  // TIOCPTYUNLK -> Linux TIOCSPTLCK(0)
+        int unlock = 0;
+        return host(ioctl(fd, 0x40045431u, &unlock));
+      }
+      if (req == 0x40807453u) {  // TIOCPTYGNAME -> Linux TIOCGPTN -> "/dev/pts/N"
+        unsigned int ptn = 0;
+        if (ioctl(fd, 0x80045430u, &ptn) != 0) return Sys::fail(d::err(errno));
+        char pty[128] = {};
+        snprintf(pty, sizeof pty, "/dev/pts/%u", ptn);
+        if (a[2]) memcpy(gp<void>(a[2]), pty, sizeof pty);
+        return Sys::ok();
+      }
+      if (req == 0x20007461u)  // TIOCSCTTY -> Linux TIOCSCTTY
+        return host(ioctl(fd, 0x540Eu, 0));
+      if (req == 0x40047477u) {  // TIOCGPGRP -> Linux TIOCGPGRP
+        return host(ioctl(fd, 0x540Fu, gp<void>(a[2])));
+      }
+      if (req == 0x80047476u) {  // TIOCSPGRP -> Linux TIOCSPGRP
+        return host(ioctl(fd, 0x5410u, gp<void>(a[2])));
+      }
+      switch (req) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
