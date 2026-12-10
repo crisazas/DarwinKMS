@@ -70,6 +70,7 @@ const Entry kEntries[] = {
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
+    {"kern.hostid", {1, 11}, [] { return i32(0); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},

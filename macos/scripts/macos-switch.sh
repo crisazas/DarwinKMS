@@ -109,12 +109,23 @@ for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.compos
 done
 [ -n "\${COMPOSER_SVC}" ] || COMPOSER_SVC="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer' || true)"
 
+macos_ikernel_pids() {
+    ls -l /proc/[0-9]*/exe 2>/dev/null | grep "\${MACOS_DIR}/ikernel" | sed -E 's|.*/proc/([0-9]+)/exe.*|\1|' || true
+}
+
+macos_gpu_pids() {
+    ls -l /proc/[0-9]*/exe 2>/dev/null | grep "gpu-host" | sed -E 's|.*/proc/([0-9]+)/exe.*|\1|' || true
+}
+
 kill_macos() {
     for _pass in 1 2 3; do
-        for _bin in oneos-ios-drm oneos-ios-audio gpu-host; do
+        for _bin in oneos-ios-drm oneos-ios-audio; do
             kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true
         done
-        pkill -9 -f "\${MACOS_DIR}/ikernel" 2>/dev/null || true
+        _gpids="\$(macos_gpu_pids)"
+        [ -n "\$_gpids" ] && kill -9 \$_gpids 2>/dev/null || true
+        _ipids="\$(macos_ikernel_pids)"
+        [ -n "\$_ipids" ] && kill -9 \$_ipids 2>/dev/null || true
         sleep 0.15
     done
 }
@@ -160,7 +171,7 @@ restore_oneui() {
 trap restore_oneui EXIT INT TERM
 
 # Always restart macOS processes when --push updated ikernel or if gpu-host is not running.
-if [ "${PUSH}" = "1" ] || ! pgrep -x gpu-host >/dev/null 2>&1; then
+if [ "${PUSH}" = "1" ] || [ -z "\$(macos_gpu_pids)" ]; then
     kill_macos
     sleep 0.4
     cd "\${GPU_DIR}"
@@ -177,7 +188,7 @@ if [ "${PUSH}" = "1" ] || ! pgrep -x gpu-host >/dev/null 2>&1; then
     grep -q "listening on" "\${MACOS_DIR}/gpu.log" || { echo "ERROR: gpu-host failed to start:"; tail -n 20 "\${MACOS_DIR}/gpu.log"; exit 1; }
 fi
 
-if ! pgrep -f "\${MACOS_DIR}/ikernel" >/dev/null 2>&1; then
+if [ -z "\$(macos_ikernel_pids)" ]; then
     cd "\${MACOS_DIR}"
     rm -f "\${MACOS_DIR}/boot.log"
     (setsid "\${MACOS_DIR}/ikernel" \
@@ -185,7 +196,6 @@ if ! pgrep -f "\${MACOS_DIR}/ikernel" >/dev/null 2>&1; then
         --gpu @macos-gpu \
         --panel-port "\${PANEL_PORT}" \
         --panel "\${RES}@\${PPI}" \
-        --log frames \
         /sbin/launchd > "\${MACOS_DIR}/boot.log" 2>&1 < /dev/null &)
 fi
 

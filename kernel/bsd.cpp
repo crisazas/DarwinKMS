@@ -50,6 +50,7 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -321,7 +322,9 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      strncpy(gp<char>(arg), guest, 1024);
+      size_t len = strnlen(guest, 1023);
+      memcpy(gp<char>(arg), guest, len);
+      gp<char>(arg)[len] = '\0';
       return Sys::ok();
     }
     case 48:   // F_NOCACHE
@@ -1541,10 +1544,43 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
         return Sys::ok();
       }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 5) {
+        // SYSCALL_EXTENSION_ISSUE: {ext_class, type, subject, flags, out_buf, pid, pidversion}.
+        // Callers (notably secinitd via sandbox_extension_issue_file_to_process) expect a
+        // non-empty NUL-terminated token written into out_buf (libsystem_sandbox allocates 0x3ff0).
+        uint64_t args[7];
+        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        const char* cls = args[0] ? gstr(args[0]) : "com.apple.app-sandbox.read-write";
+        const char* subj = args[2] ? gstr(args[2]) : "";
+        char tok[2048];
+        int n = snprintf(tok, sizeof tok,
+                         "0000000000000000000000000000000000000000000000000000000000000000;"
+                         "00;00000000;00000000;00000000;000000000000001a;%s;01;0;%s",
+                         cls, subj);
+        size_t len = (n > 0 && static_cast<size_t>(n) < sizeof tok) ? static_cast<size_t>(n) + 1
+                                                                    : sizeof tok;
+        tok[len - 1] = '\0';
+        if (!args[4] || !vm::range_in_guest(args[4], len)) return Sys::fail(d::EFAULT_);
+        memcpy(gp<uint8_t>(args[4]), tok, len);
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 6) {
+        // SYSCALL_EXTENSION_CONSUME: {token, token_len, int64_t* handle_out}.
+        uint64_t args[3];
+        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        if (args[2] && vm::range_in_guest(args[2], 8)) {
+          static std::atomic<int64_t> next_ext_handle{1};
+          int64_t h = next_ext_handle.fetch_add(1, std::memory_order_relaxed);
+          memcpy(gp<uint8_t>(args[2]), &h, 8);
+        }
+        return Sys::ok();
+      }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
-        return Sys::fail(d::ENOENT_);      // no quarantine attribute on proc/file
+        return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
@@ -1657,11 +1693,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       proc::on_exit(6);
       _exit(134);
     }
-    case B_fsgetpath: {
-      // fsgetpath(buf, size, fsid_t*, objid)
+    case B_fsgetpath:
+    case B_fsgetpath_ext: {
+      // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
+      char cached[path::kMax];
       const char* known = loader::known_path(fsid[0], a[3]);
+      if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached))
+        known = cached;
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));

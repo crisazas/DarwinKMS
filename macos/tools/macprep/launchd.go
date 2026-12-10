@@ -25,7 +25,6 @@ var cliKeepLabels = map[string]bool{
 	"com.apple.securityd":             true,
 	"com.apple.trustd":                true,
 	"com.apple.runningboardd":         true,
-	"com.apple.timed":                 true,
 	"com.apple.usermanagerd":          true,
 	"dev.darwinkms.macos-shell":       true,
 }
@@ -81,6 +80,9 @@ var macDisabledLabels = map[string]bool{
 	"com.apple.powerd":                        true, // deadlocks with opendirectoryd at boot without IOPM
 	"com.apple.AppSSODaemon":                  true, // enterprise Platform SSO crashes on startup and stalls LoginUIKit
 	"com.apple.AppSSOAgent.login":             true,
+	"com.apple.timed":                         true, // crash-loops without NTP/RTC hardware service
+	"com.apple.colorsyncd":                    true, // crash-loops and blocks WindowServer ColorSync XPC workers
+	"com.apple.mobileactivationd":             true, // crash-loops without SEP/activation hardware
 }
 
 func jobProgram(job map[string]any) string {

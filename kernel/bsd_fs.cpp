@@ -303,6 +303,34 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
+// Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
+// fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
+constexpr size_t kInoCacheSize = 512;
+struct InoCacheSlot {
+  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+  uint64_t key = 0;
+  char path[256]{};
+};
+InoCacheSlot g_ino_cache[kInoCacheSize];
+
+uint64_t ino_key(int32_t fsid, uint64_t ino) {
+  return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
+}
+
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
+  size_t len = strlen(guest_path);
+  if (len >= sizeof(InoCacheSlot::path)) return;
+  uint64_t k = ino_key(fsid, ino);
+  InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  uint32_t v = s.seq.load(std::memory_order_relaxed);
+  if (v & 1) return;  // another thread is writing this slot
+  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
+  s.key = k;
+  memcpy(s.path, guest_path, len + 1);
+  s.seq.store(v + 2, std::memory_order_release);
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -364,7 +392,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
-  if (vol_root) st.st_ino = 2;
+  if (vol_root)
+    st.st_ino = 2;
+  else
+    record_inode_path(mnt.fsid, st.st_ino, guest_path);
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
@@ -717,6 +748,22 @@ const char* mount_point(int32_t fsid) {
   for (int i = 0; i < n_mounts; ++i)
     if (ms[i].fsid == fsid) return ms[i].on;
   return nullptr;
+}
+
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (ino <= 2) return false;
+  uint64_t k = ino_key(fsid, ino);
+  const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  uint32_t v1 = s.seq.load(std::memory_order_acquire);
+  if ((v1 & 1) || s.key != k) return false;
+  char tmp[sizeof(InoCacheSlot::path)];
+  memcpy(tmp, s.path, sizeof tmp);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (s.seq.load(std::memory_order_relaxed) != v1) return false;
+  size_t len = strnlen(tmp, sizeof tmp - 1);
+  if (len == 0 || len + 1 > cap) return false;
+  memcpy(out, tmp, len + 1);
+  return true;
 }
 
 int32_t volume_dev(const char* host_path) {
