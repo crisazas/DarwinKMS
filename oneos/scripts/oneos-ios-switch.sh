@@ -234,11 +234,14 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     ZYGOTE_GUARD_PID=\$!
     # In --mode full, system_server (and Samsung SSRM) are stopped, while Linux kernel/AOP
     # hardware thermal protection (tsens, thermal-engine, BCL) stays active. Release SSRM's
-    # stale screen-off clamp and run a 0.5 s stepped Snapdragon 8 Elite thermal guard:
+    # stale screen-off clamp and run a 0.5 s stepped Snapdragon 8 Elite thermal guard using
+    # Samsung's case thermistor (battery/lrp, fallback sec-ap-thermistor), battery cell temp,
+    # 3-sample SoC minimum smoothing (ignores transient SM8750 junction spikes), and a 10 s
+    # dwell timer before releasing a thermal step (inspired by akshaynexus/OneiOS & YumikoHayamato, MIT):
     #   normal  : 80% CPU clocks + GPU pwrlevel 0
-    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (CPU/GPU >= 75 C or battery >= 45 C)
-    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (CPU/GPU >= 82 C or battery >= 47 C)
-    #   hysteresis: step 2 -> step 1 at <= 74 C / <= 44 C; step 1 -> normal at <= 68 C / <= 42 C
+    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (soc3 >= 80 C | lrp >= 44.0 C | bat >= 45.0 C)
+    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (soc3 >= 88 C | lrp >= 46.5 C | bat >= 47.0 C)
+    #   release : step 2 -> 1 at <= 78/44.5/44.5 C; step 1 -> 0 at <= 72/42.0/42.5 C (after >= 10 s dwell)
     [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
     (
@@ -251,10 +254,13 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
         MID0=\$((MAX0 * 70 / 100)); MID6=\$((MAX6 * 70 / 100))
         LOW0=\$((MAX0 * 55 / 100)); LOW6=\$((MAX6 * 55 / 100))
         LEVEL=-1
+        DWELL=0
+        SOC0=0; SOC1=0; SOC2=0
         while true; do
             maxt=0
             for z in /sys/class/thermal/thermal_zone*; do
                 case "\$(cat "\$z/type" 2>/dev/null)" in
+                    cpu-hw-trip-*) continue ;;
                     cpu-0-*|cpu-1-*|cpuss-*|gpuss-*)
                         t="\$(cat "\$z/temp" 2>/dev/null || echo 0)"
                         case "\$t" in ''|*[!0-9]*) t=0 ;; esac
@@ -262,22 +268,32 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
                         ;;
                 esac
             done
+            # 3-sample minimum window for SoC junction temperature
+            SOC0="\$SOC1"; SOC1="\$SOC2"; SOC2="\$maxt"
+            soc_min="\$SOC0"
+            [ "\$SOC1" -lt "\$soc_min" ] && soc_min="\$SOC1"
+            [ "\$SOC2" -lt "\$soc_min" ] && soc_min="\$SOC2"
+
             batt="\$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
             case "\$batt" in ''|*[!0-9]*) batt=0 ;; esac
+
+            caset="\$(cat /sys/class/power_supply/battery/lrp 2>/dev/null || cat /sys/class/sec/sec-ap-thermistor/temperature 2>/dev/null || echo 0)"
+            case "\$caset" in ''|*[!0-9]*) caset=0 ;; esac
+
             want="\$LEVEL"
             if [ "\$LEVEL" -lt 0 ]; then
                 want=0
             fi
-            if [ "\$maxt" -ge 82000 ] || [ "\$batt" -ge 470 ]; then
+            if [ "\$soc_min" -ge 88000 ] || [ "\$caset" -ge 465 ] || [ "\$batt" -ge 470 ]; then
                 want=2
             elif [ "\$LEVEL" = 2 ]; then
-                if [ "\$maxt" -le 74000 ] && [ "\$batt" -le 440 ]; then
+                if [ "\$DWELL" -ge 20 ] && [ "\$soc_min" -le 78000 ] && [ "\$caset" -le 445 ] && [ "\$batt" -le 445 ]; then
                     want=1
                 fi
-            elif [ "\$maxt" -ge 75000 ] || [ "\$batt" -ge 450 ]; then
+            elif [ "\$soc_min" -ge 80000 ] || [ "\$caset" -ge 440 ] || [ "\$batt" -ge 450 ]; then
                 want=1
             elif [ "\$LEVEL" = 1 ]; then
-                if [ "\$maxt" -le 68000 ] && [ "\$batt" -le 420 ]; then
+                if [ "\$DWELL" -ge 20 ] && [ "\$soc_min" -le 72000 ] && [ "\$caset" -le 420 ] && [ "\$batt" -le 425 ]; then
                     want=0
                 fi
             fi
@@ -296,6 +312,9 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
                     [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
                 fi
                 LEVEL="\$want"
+                DWELL=0
+            else
+                DWELL=\$((DWELL + 1))
             fi
             sleep 0.5
         done
