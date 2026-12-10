@@ -68,6 +68,191 @@ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrap
 // Built-in panel state (g_panel_width x g_panel_height at g_panel_ppi).
 bool g_panel_on = true;  // as iBoot leaves it, showing the logo
 
+// ---- host hardware bridges: Linux sysfs battery & display backlight -------------------------
+
+bool read_sysfs_str(const char* path, std::string* out) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[128];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) --n;
+  out->assign(buf, static_cast<size_t>(n));
+  return true;
+}
+
+bool read_sysfs_ll(const char* path, long long* out) {
+  std::string s;
+  if (!read_sysfs_str(path, &s) || s.empty()) return false;
+  char* end = nullptr;
+  errno = 0;
+  long long v = strtoll(s.c_str(), &end, 10);
+  if (errno != 0 || end == s.c_str()) return false;
+  *out = v;
+  return true;
+}
+
+bool write_sysfs_ll(const char* path, long long val) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[32];
+  int len = snprintf(buf, sizeof(buf), "%lld\n", val);
+  ssize_t w = (len > 0) ? write(fd, buf, static_cast<size_t>(len)) : -1;
+  close(fd);
+  return w > 0;
+}
+
+struct HostBacklight {
+  std::mutex lock;
+  bool probed = false;
+  std::string path;
+  long long max_bl = 0;
+  long long saved_bl = -1;
+
+  bool ensure_probed_locked() {
+    if (probed) return !path.empty();
+    probed = true;
+    static const char* const kCandidates[] = {
+        "/sys/class/backlight/panel0-backlight",
+        "/sys/class/backlight/panel",
+        "/sys/class/backlight/backlight",
+    };
+    for (const char* dir : kCandidates) {
+      std::string max_p = std::string(dir) + "/max_brightness";
+      long long mx = 0;
+      if (read_sysfs_ll(max_p.c_str(), &mx) && mx > 0) {
+        std::string cur_p = std::string(dir) + "/brightness";
+        if (access(cur_p.c_str(), W_OK) == 0) {
+          path = cur_p;
+          max_bl = mx;
+          long long cur = 0;
+          if (read_sysfs_ll(cur_p.c_str(), &cur) && cur > 0) saved_bl = cur;
+          logf("iokit: host backlight %s (max=%lld, cur=%lld)", path.c_str(), max_bl, saved_bl);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void set_norm(double norm) {
+    std::lock_guard<std::mutex> hold(lock);
+    if (!ensure_probed_locked()) return;
+    if (norm < 0.0) norm = 0.0;
+    if (norm > 1.0) norm = 1.0;
+    long long target = 0;
+    if (norm > 0.0) {
+      // Smooth perceptual curve (approx gamma 2.2) across OLED DBV range while keeping
+      // a safe readable floor (~2 nits) whenever the slider is non-zero.
+      long long floor_bl = max_bl / 600;
+      if (floor_bl < 10) floor_bl = 10;
+      if (floor_bl > max_bl) floor_bl = 1;
+      double curved = norm * norm * (0.65 + 0.35 * norm);
+      target = floor_bl + static_cast<long long>((max_bl - floor_bl) * curved + 0.5);
+      if (target > max_bl) target = max_bl;
+      saved_bl = target;
+    }
+    if (g_panel_on) write_sysfs_ll(path.c_str(), target);
+  }
+
+  void set_power(bool on) {
+    std::lock_guard<std::mutex> hold(lock);
+    if (!ensure_probed_locked()) return;
+    if (!on) {
+      long long cur = 0;
+      if (read_sysfs_ll(path.c_str(), &cur) && cur > 0) saved_bl = cur;
+      write_sysfs_ll(path.c_str(), 0);
+    } else {
+      long long restore = saved_bl > 0 ? saved_bl : (max_bl / 4 > 0 ? max_bl / 4 : 1);
+      write_sysfs_ll(path.c_str(), restore);
+    }
+  }
+};
+HostBacklight g_host_bl;
+
+std::string g_battery_dir;
+uint64_t g_battery_last_ms = 0;
+
+struct BatteryInterest {
+  uint32_t wake_port = 0;
+  uint64_t ref[8] = {};
+};
+std::mutex g_bat_lock;
+std::vector<BatteryInterest> g_bat_interests;
+int g_bat_watcher_pid = 0;
+
+struct BatterySnapshot {
+  long long cap = -1;
+  bool charging = false;
+  bool external = false;
+  bool valid = false;
+};
+
+BatterySnapshot read_battery_snapshot() {
+  BatterySnapshot s;
+  if (g_battery_dir.empty()) return s;
+  if (!read_sysfs_ll((g_battery_dir + "/capacity").c_str(), &s.cap)) return s;
+  if (s.cap < 0) s.cap = 0;
+  if (s.cap > 100) s.cap = 100;
+  std::string status;
+  read_sysfs_str((g_battery_dir + "/status").c_str(), &status);
+  s.charging = (status == "Charging");
+  long long usb_on = 0, ac_on = 0, wl_on = 0;
+  read_sysfs_ll("/sys/class/power_supply/usb/online", &usb_on);
+  read_sysfs_ll("/sys/class/power_supply/ac/online", &ac_on);
+  read_sysfs_ll("/sys/class/power_supply/wireless/online", &wl_on);
+  s.external = s.charging || status == "Full" || status == "Not charging" || usb_on > 0 || ac_on > 0 || wl_on > 0;
+  s.valid = true;
+  return s;
+}
+
+void* battery_watcher(void*) {
+  BatterySnapshot prev = read_battery_snapshot();
+  for (;;) {
+    usleep(2000 * 1000);
+    BatterySnapshot cur = read_battery_snapshot();
+    if (!cur.valid) continue;
+    if (prev.valid && cur.cap == prev.cap && cur.charging == prev.charging && cur.external == prev.external)
+      continue;
+    prev = cur;
+    std::vector<BatteryInterest> targets;
+    {
+      std::lock_guard<std::mutex> hold(g_bat_lock);
+      targets = g_bat_interests;
+    }
+    for (const auto& bi : targets) {
+      if (!bi.wake_port) continue;
+      struct __attribute__((packed)) {
+        uint32_t bits;
+        uint32_t size;
+        uint32_t remote;
+        uint32_t local;
+        uint32_t voucher;
+        uint32_t id;            // kOSNotificationMessageID = 53
+        uint32_t content_size;  // sizeof(IOServiceInterestContent64) = 12 (#pragma pack(4))
+        uint32_t type;          // kIOServiceMessageNotificationType = 160
+        uint64_t ref[8];
+        uint32_t msg_type;      // kIOMessageServicePropertyChange = 0xe0000130
+        uint64_t msg_arg;
+      } msg{};
+      msg.bits = 20;  // MACH_MSG_TYPE_MAKE_SEND
+      msg.size = sizeof(msg);
+      msg.remote = bi.wake_port;
+      msg.id = 53;
+      msg.content_size = 12;
+      msg.type = 160;
+      memcpy(msg.ref, bi.ref, sizeof(msg.ref));
+      msg.msg_type = 0xe0000130u;
+      msg.msg_arg = 0;
+      ipc::kernel_send(bi.wake_port, 20, reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+    }
+    logf("iokit: battery changed -> cap=%lld%% charging=%d external=%d (notified %zu)",
+         cur.cap, cur.charging ? 1 : 0, cur.external ? 1 : 0, targets.size());
+  }
+  return nullptr;
+}
+
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
 struct Value {
@@ -475,6 +660,162 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+Value make_str(const char* s) {
+  Value v;
+  v.t = Value::kString;
+  v.s = s;
+  return v;
+}
+
+Value make_num(uint64_t n, uint32_t bits = 64) {
+  Value v;
+  v.t = Value::kNumber;
+  v.num = n;
+  v.bits = bits;
+  return v;
+}
+
+Value make_bool(bool b) {
+  Value v;
+  v.t = Value::kBool;
+  v.b = b;
+  return v;
+}
+
+void set_dict_prop(Value& dict, const char* key, Value val) {
+  if (dict.t != Value::kDict) dict.t = Value::kDict;
+  for (auto& kv : dict.dict) {
+    if (kv.first == key) {
+      kv.second = std::move(val);
+      return;
+    }
+  }
+  dict.dict.emplace_back(key, std::move(val));
+}
+
+void refresh_battery_props(Node& n, bool force = false) {
+  if (g_battery_dir.empty()) return;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+  if (!force && g_battery_last_ms && now_ms - g_battery_last_ms < 1000) return;
+  g_battery_last_ms = now_ms;
+
+  long long cap = 100;
+  read_sysfs_ll((g_battery_dir + "/capacity").c_str(), &cap);
+  if (cap < 0) cap = 0;
+  if (cap > 100) cap = 100;
+
+  std::string status;
+  read_sysfs_str((g_battery_dir + "/status").c_str(), &status);
+  bool charging = (status == "Charging");
+  bool full = (status == "Full" || cap >= 100);
+
+  long long usb_on = 0, ac_on = 0, wl_on = 0;
+  read_sysfs_ll("/sys/class/power_supply/usb/online", &usb_on);
+  read_sysfs_ll("/sys/class/power_supply/ac/online", &ac_on);
+  read_sysfs_ll("/sys/class/power_supply/wireless/online", &wl_on);
+  bool external = charging || status == "Full" || status == "Not charging" || usb_on > 0 || ac_on > 0 || wl_on > 0;
+
+  long long volt_uv = 4200000;
+  read_sysfs_ll((g_battery_dir + "/voltage_now").c_str(), &volt_uv);
+  long long volt_mv = volt_uv > 10000 ? volt_uv / 1000 : volt_uv;
+
+  long long curr_ua = 0;
+  read_sysfs_ll((g_battery_dir + "/current_now").c_str(), &curr_ua);
+  long long curr_ma = curr_ua / 1000;
+
+  long long temp_t = 300;
+  read_sysfs_ll((g_battery_dir + "/temp").c_str(), &temp_t);
+  long long temp_c100 = temp_t * 10;  // sysfs tenths of C -> Apple 0.01 C
+
+  long long design_uah = 3900000;
+  read_sysfs_ll((g_battery_dir + "/charge_full_design").c_str(), &design_uah);
+  long long design_mah = design_uah > 10000 ? design_uah / 1000 : design_uah;
+  if (design_mah <= 0) design_mah = 3900;
+
+  long long full_uah = design_uah;
+  read_sysfs_ll((g_battery_dir + "/charge_full").c_str(), &full_uah);
+  long long full_mah = full_uah > 10000 ? full_uah / 1000 : full_uah;
+  if (full_mah <= 0) full_mah = design_mah;
+  long long cur_mah = full_mah * cap / 100;
+
+  long long cycles = 1;
+  read_sysfs_ll((g_battery_dir + "/cycle_count").c_str(), &cycles);
+  if (cycles < 0) cycles = 0;
+
+  set_dict_prop(n.props, "BatteryInstalled", make_bool(true));
+  set_dict_prop(n.props, "CurrentCapacity", make_num(static_cast<uint64_t>(cap)));
+  set_dict_prop(n.props, "MaxCapacity", make_num(100));
+  set_dict_prop(n.props, "AppleRawCurrentCapacity", make_num(static_cast<uint64_t>(cur_mah)));
+  set_dict_prop(n.props, "AppleRawMaxCapacity", make_num(static_cast<uint64_t>(full_mah)));
+  set_dict_prop(n.props, "NominalChargeCapacity", make_num(static_cast<uint64_t>(full_mah)));
+  set_dict_prop(n.props, "DesignCapacity", make_num(static_cast<uint64_t>(design_mah)));
+  set_dict_prop(n.props, "IsCharging", make_bool(charging));
+  set_dict_prop(n.props, "ExternalConnected", make_bool(external));
+  set_dict_prop(n.props, "ExternalChargeCapable", make_bool(external));
+  set_dict_prop(n.props, "FullyCharged", make_bool(full));
+  set_dict_prop(n.props, "Voltage", make_num(static_cast<uint64_t>(volt_mv)));
+  set_dict_prop(n.props, "Amperage", make_num(static_cast<uint64_t>(curr_ma)));
+  set_dict_prop(n.props, "InstantAmperage", make_num(static_cast<uint64_t>(curr_ma)));
+  set_dict_prop(n.props, "Temperature", make_num(static_cast<uint64_t>(temp_c100)));
+  set_dict_prop(n.props, "CycleCount", make_num(static_cast<uint64_t>(cycles)));
+  set_dict_prop(n.props, "AtWarnLevel", make_bool(cap <= 20 && !external));
+  set_dict_prop(n.props, "AtCriticalLevel", make_bool(cap <= 5 && !external));
+  set_dict_prop(n.props, "TimeRemaining", make_num(65535));
+  set_dict_prop(n.props, "AvgTimeToEmpty", make_num(65535));
+  set_dict_prop(n.props, "AvgTimeToFull", make_num(65535));
+  set_dict_prop(n.props, "UpdateTime", make_num(static_cast<uint64_t>(time(nullptr))));
+  set_dict_prop(n.props, "AdapterInfo", make_num(0));
+  set_dict_prop(n.props, "Location", make_num(0));
+  set_dict_prop(n.props, "BatteryInvalidWakeSeconds", make_num(30));
+  set_dict_prop(n.props, "PostChargeWaitSeconds", make_num(120));
+  set_dict_prop(n.props, "PostDischargeWaitSeconds", make_num(120));
+  set_dict_prop(n.props, "Serial", make_str("DARWINKMSBAT01"));
+  set_dict_prop(n.props, "DeviceName", make_str("DarwinKMS-Battery"));
+}
+
+// Publishes an AppleSmartBattery / IOPMPowerSource service backed by Linux
+// /sys/class/power_supply/* so iOS powerd and the status bar show real battery level & charging.
+void add_power_source() {
+  static const char* const kDirs[] = {
+      "/sys/class/power_supply/battery",
+      "/sys/class/power_supply/BAT0",
+      "/sys/class/power_supply/BAT1",
+  };
+  for (const char* dir : kDirs) {
+    long long cap = 0;
+    if (read_sysfs_ll((std::string(dir) + "/capacity").c_str(), &cap)) {
+      g_battery_dir = dir;
+      break;
+    }
+  }
+  if (g_battery_dir.empty()) return;
+
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+
+  Node n;
+  n.name = "AppleSmartBattery";
+  n.cls = "AppleSmartBattery";
+  n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", make_str("AppleSmartBattery")},
+                  {"IOProviderClass", make_str("AppleARMPE")},
+                  {"IOMatchCategory", make_str("IOPMPowerSource")}};
+  refresh_battery_props(n, true);
+  n.parent = platform;
+  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -498,6 +839,7 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   add_accelerator();
+  add_power_source();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -990,6 +1332,10 @@ void reset_after_fork() {
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
+  new (&g_host_bl.lock) std::mutex();
+  new (&g_bat_lock) std::mutex();
+  g_bat_interests.clear();
+  g_bat_watcher_pid = 0;
   g_swaps.clear();
   g_swaps_pid = 0;
 }
@@ -1418,11 +1764,34 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.ports.push_back(iterator_port(found));
       return true;
     }
-    case 2850: case 2869:  // io_service_add_interest_notification(_64)
-      // The notification object: nothing here changes state, so it never fires. A null
-      // object reads as a failure (IORegisterForSystemPower's callers give up).
+    case 2850: case 2869: {  // io_service_add_interest_notification(_64)
+      // For AppleSmartBattery, record wake_port + async reference and watch host sysfs so
+      // powerd receives live kIOMessageServicePropertyChange updates on plug/unplug/% change.
+      if (node >= 0 && g_nodes[node].cls == "AppleSmartBattery" && rq.nports > 0) {
+        std::string interest = rd.cstr();
+        BatteryInterest bi;
+        bi.wake_port = rq.ports[0];
+        if (rq.id == 2869) {
+          std::vector<uint64_t> refs = rd.scalars();
+          for (size_t i = 0; i < refs.size() && i < 8; ++i) bi.ref[i] = refs[i];
+        } else {
+          uint32_t nref = rd.u32();
+          for (uint32_t i = 0; i < nref && i < 8; ++i) bi.ref[i] = rd.u32();
+        }
+        std::lock_guard<std::mutex> hold(g_bat_lock);
+        g_bat_interests.push_back(bi);
+        if (g_bat_watcher_pid != getpid()) {
+          pthread_t th;
+          if (create_host_thread(&th, nullptr, battery_watcher, nullptr) == 0) {
+            pthread_detach(th);
+            g_bat_watcher_pid = getpid();
+          }
+        }
+        logf("iokit: battery interest '%s' registered (port=%#x)", interest.c_str(), bi.wake_port);
+      }
       out.ports.push_back(iterator_port({}));
       return true;
+    }
     case 2809: {  // io_registry_entry_from_path
       std::string p = rd.cstr();
       int i = from_path(p);
@@ -1513,6 +1882,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // get_property (XML, by name), get_property_bin(plane, name, options),
       // get_property_bin_buf(plane, name, options, buf, bufsize), get_property_recursively
       if (!need_node()) return true;
+      if (g_nodes[node].cls == "AppleSmartBattery") refresh_battery_props(g_nodes[node]);
       std::string plane, nm;
       uint32_t options = 0;
       if (rq.id == 2805) {
@@ -1560,6 +1930,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
+      if (g_nodes[node].cls == "AppleSmartBattery") refresh_battery_props(g_nodes[node]);
       Value all = g_nodes[node].props;
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
@@ -1626,7 +1997,112 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))
         gpu::close(g_conns[rq.kobj_data].type);
-      if (rq.id == 2828 || rq.id == 2821) out.u32(0);  // result
+      if (rq.id == 2828 || rq.id == 2821) {
+        int target = node;
+        if (rq.id == 2821 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size())
+          target = g_conns[rq.kobj_data].node;
+        if (rq.bits & 0x80000000u) {
+          const uint8_t* p = rq.body;
+          uint32_t dcount = 0;
+          if (rq.size >= 28) memcpy(&dcount, p, 4);
+          p += 4;
+          const uint8_t* endp = rq.body + (rq.size > 24 ? rq.size - 24 : 0);
+          for (uint32_t i = 0; i < dcount && i < 16 && p + 12 <= endp; ++i) {
+            uint8_t dtype = p[11];
+            if (dtype == 0) {
+              p += 12;
+              continue;
+            }
+            if (p + 16 > endp) break;
+            if (dtype == 1 /* MACH_MSG_OOL_DESCRIPTOR */) {
+              uint64_t addr = 0;
+              uint32_t len = 0;
+              memcpy(&addr, p, 8);
+              memcpy(&len, p + 12, 4);
+              if (addr && len && len <= (1u << 20) && vm::range_in_guest(addr, len)) {
+                std::string raw(reinterpret_cast<const char*>(addr), len);
+                Value d;
+                if (parse_matching(raw, &d) && d.t == Value::kDict) {
+                  auto try_brightness = [&](const Value& dict) {
+                    auto apply_val = [&](const std::string& k, const Value& v) -> bool {
+                      std::string lk = k;
+                      for (char& ch : lk)
+                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                      const bool is_nits = (lk.find("nit") != std::string::npos);
+                      const bool is_bl = is_nits || lk.find("bright") != std::string::npos ||
+                                         lk.find("backlight") != std::string::npos ||
+                                         lk.find("luminance") != std::string::npos;
+                      if (!is_bl) return false;
+                      double norm = -1.0;
+                      if (v.t == Value::kNumber) {
+                        uint64_t raw_u = v.num;
+                        if (is_nits) {
+                          double nits = (raw_u > 4096) ? static_cast<double>(raw_u) / 65536.0
+                                                       : static_cast<double>(raw_u);
+                          norm = nits / 800.0;
+                        } else if (raw_u <= 100) {
+                          norm = static_cast<double>(raw_u) / 100.0;
+                        } else if (raw_u <= 1024) {
+                          norm = static_cast<double>(raw_u) / 1024.0;
+                        } else if (raw_u <= 65536) {
+                          norm = static_cast<double>(raw_u) / 65536.0;
+                        } else {
+                          // Q16.16 nits or float32 bits
+                          double q16 = static_cast<double>(raw_u) / 65536.0;
+                          norm = q16 / 800.0;
+                        }
+                      } else if (v.t == Value::kData && v.s.size() == 4) {
+                        float f = 0.0f;
+                        memcpy(&f, v.s.data(), 4);
+                        if (f >= 0.0f && f <= 1.0f) norm = f;
+                        else if (f > 1.0f && f <= 4000.0f) norm = f / 800.0;
+                      } else if (v.t == Value::kData && v.s.size() == 8) {
+                        double dv = 0.0;
+                        memcpy(&dv, v.s.data(), 8);
+                        if (dv >= 0.0 && dv <= 1.0) norm = dv;
+                        else if (dv > 1.0 && dv <= 4000.0) norm = dv / 800.0;
+                      }
+                      if (norm >= 0.0) {
+                        g_host_bl.set_norm(norm);
+                        logf("iokit: backlight set via %s.%s -> norm=%.3f",
+                             target >= 0 ? g_nodes[target].name.c_str() : "?", k.c_str(), norm);
+                        return true;
+                      }
+                      return false;
+                    };
+                    for (const auto& kv : dict.dict) {
+                      if (target >= 0) set_dict_prop(g_nodes[target].props, kv.first.c_str(), kv.second);
+                      if (kv.second.t == Value::kDict) {
+                        for (const auto& sub : kv.second.dict) apply_val(sub.first, sub.second);
+                      } else {
+                        apply_val(kv.first, kv.second);
+                      }
+                    }
+                  };
+                  if (target >= 0 && (g_nodes[target].cls == "IOMobileFramebufferShim" ||
+                                      g_nodes[target].cls == "AppleARMBacklight" ||
+                                      g_nodes[target].name.find("disp") != std::string::npos ||
+                                      g_nodes[target].name.find("backl") != std::string::npos)) {
+                    logf("iokit: set_properties(%u) on %s: %s", rq.id, g_nodes[target].name.c_str(),
+                         describe(d).c_str());
+                  } else {
+                    std::string desc = describe(d);
+                    if (desc.find("Bright") != std::string::npos || desc.find("bright") != std::string::npos ||
+                        desc.find("Backl") != std::string::npos || desc.find("Nits") != std::string::npos) {
+                      logf("iokit: set_properties(%u) on %s: %s", rq.id,
+                           target >= 0 ? g_nodes[target].name.c_str() : "?", desc.c_str());
+                    }
+                  }
+                  try_brightness(d);
+                }
+              }
+              break;
+            }
+            p += 16;
+          }
+        }
+        out.u32(0);  // result
+      }
       return true;
     case 2831:  // io_service_get_busy_state
       out.u32(0);
@@ -1808,6 +2284,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           g_panel_on = scalars[0] != 0;
+          g_host_bl.set_power(g_panel_on);
           hostlink::power(g_panel_on);
           if (!g_panel_on) swaps_blank();
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState

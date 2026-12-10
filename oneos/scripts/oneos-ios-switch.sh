@@ -55,6 +55,9 @@ if [ "${PUSH}" = "1" ]; then
     adb shell "mkdir -p ${STAGE}/bin ${GPU_DIR}/turnip"
     adb push "${REPO_ROOT}/build/oneos/bin/oneos-turnip-exec" "${STAGE}/bin/" >/dev/null
     adb push "${REPO_ROOT}/build/oneos/bin/oneos-ios-drm" "${STAGE}/bin/" >/dev/null
+    if [ -f "${REPO_ROOT}/build/oneos/bin/oneos-ios-audio" ]; then
+        adb push "${REPO_ROOT}/build/oneos/bin/oneos-ios-audio" "${STAGE}/bin/" >/dev/null
+    fi
     if [ -f "${REPO_ROOT}/build/oneos/bin/gpu-host" ]; then
         adb push "${REPO_ROOT}/build/oneos/bin/gpu-host" "${GPU_DIR}/bin/gpu-host" >/dev/null
         adb shell "chmod +x ${GPU_DIR}/bin/gpu-host"
@@ -65,13 +68,17 @@ if [ "${PUSH}" = "1" ]; then
     elif [ -f "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" ]; then
         adb push "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" "${GPU_DIR}/turnip/libvulkan_freedreno.so" >/dev/null
     fi
-    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
+    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${STAGE}/bin/oneos-ios-audio ${IDROID_DIR}/ikernel 2>/dev/null || chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
     adb shell "chcon u:object_r:same_process_hal_file:s0 ${GPU_DIR}/turnip/libvulkan_freedreno.so 2>/dev/null || true"
 fi
 
-echo "==> Switching S25 display to OneOS iDroid (mode=${MODE}, ${RES}@${HZ}Hz, Turnip KGSL; hold Vol+ + Vol- 1.5s to return to One UI)..."
-adb shell su -c sh <<EOF
+echo "==> Switching S25 display to DarwinKMS (mode=${MODE}, ${RES}@${HZ}Hz, Turnip KGSL; hold Vol+ + Vol- 1.5s to return to One UI, even if USB is unplugged)..."
+# Stage the on-device supervisor so it runs detached (setsid, HUP-immune):
+# unplugging USB never strands the phone in a black screen, and Vol+ + Vol- always restores One UI.
+adb shell "mkdir -p ${STAGE} && cat > ${STAGE}/supervisor.sh" <<EOF
+#!/system/bin/sh
 set -e
+trap '' HUP
 SWITCH_MODE="${MODE}"
 KEEP_RUNNING="${KEEP_RUNNING}"
 STAGE="${STAGE}"
@@ -79,17 +86,23 @@ IDROID_DIR="${IDROID_DIR}"
 GPU_DIR="${GPU_DIR}"
 FROZEN_PIDS=""
 STOPPED_ZYGOTE=0
+RESTORED=0
 OLD_CPU_LIMIT=""
 OLD_GPU_PWR=""
+OLD_BL=""
 OLD_DISABLE_RESCUE="\$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
 THERMAL_PID=""
 WDOG_PID=""
 CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
 KGSL_PWR="/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel"
+BL_PATH="/sys/class/backlight/panel0-backlight/brightness"
 
-# Snapshot original SSRM limits while One UI is active (before pausing SurfaceFlinger/zygote)
+echo \$\$ > "\${STAGE}/supervisor.pid"
+
+# Snapshot original SSRM limits & panel backlight while One UI is active
 [ -r "\${CFL}" ] && OLD_CPU_LIMIT="\$(cat "\${CFL}" 2>/dev/null || true)"
 [ -r "\${KGSL_PWR}" ] && OLD_GPU_PWR="\$(cat "\${KGSL_PWR}" 2>/dev/null || true)"
+[ -r "\${BL_PATH}" ] && OLD_BL="\$(cat "\${BL_PATH}" 2>/dev/null || true)"
 
 COMPOSER_SVC=""
 for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
@@ -99,12 +112,17 @@ done
 
 kill_idroid() {
     for _pass in 1 2 3; do
-        ps -A -o PID,ARGS | awk '/ikernel --root|\/gpu-host|\/display-relay|\/oneos-ios-drm/ && !/awk/ {print \$1}' | xargs -r kill -9 2>/dev/null || true
+        for _bin in oneos-ios-drm oneos-ios-audio gpu-host display-relay; do
+            kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true
+        done
+        ps -A -o PID,ARGS | awk '/ikernel --root/ && !/awk/ {print \$1}' | xargs -r kill -9 2>/dev/null || true
         sleep 0.15
     done
 }
 
 restore_oneui() {
+    [ "\${RESTORED}" = "1" ] && return 0
+    RESTORED=1
     echo "==> Restoring One UI (mode=\${SWITCH_MODE})..."
     [ -n "\${THERMAL_PID}" ] && kill -TERM "\${THERMAL_PID}" 2>/dev/null || true
     # Ask the persistent watchdog feeder to write magic-close "V" and close fd 3 cleanly
@@ -121,6 +139,8 @@ restore_oneui() {
     if [ -w /sys/class/lcd/panel/vrr_lfd ]; then
         echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     fi
+    # Restore original panel backlight level
+    [ -n "\${OLD_BL}" ] && [ -w "\${BL_PATH}" ] && echo "\${OLD_BL}" > "\${BL_PATH}" 2>/dev/null || true
     # Restore original SSRM CPU/GPU limits (falling back to unlocked -1/0 if unset)
     [ -w "\${CFL}" ] && echo "\${OLD_CPU_LIMIT:--1}" > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo "\${OLD_GPU_PWR:-0}" > "\${KGSL_PWR}" 2>/dev/null || true
@@ -140,9 +160,10 @@ restore_oneui() {
     if [ -n "\${FROZEN_PIDS}" ]; then
         kill -CONT \${FROZEN_PIDS} 2>/dev/null || true
     fi
+    rm -f "\${STAGE}/supervisor.pid"
     echo "==> Returned to One UI cleanly."
 }
-trap restore_oneui EXIT INT TERM HUP
+trap restore_oneui EXIT INT TERM
 
 # If --push updated binaries on disk, restart any running iDroid processes so stale
 # (deleted) executables are never left running.
@@ -181,11 +202,18 @@ if ! pgrep -x ikernel >/dev/null 2>&1; then
         --refresh "${HZ}" --log frames /sbin/launchd > boot.log 2>&1 < /dev/null &)
 fi
 
+# Start native Qualcomm PAL speaker audio bridge (works in --mode full without system_server)
+if [ -x "\${STAGE}/bin/oneos-ios-audio" ] && [ -r /vendor/lib64/libpalclient.so ] && ! pgrep -x oneos-ios-audio >/dev/null 2>&1; then
+    rm -f "\${STAGE}/audio.log"
+    (LD_LIBRARY_PATH="/system/lib64:/vendor/lib64" \
+        setsid "\${STAGE}/bin/oneos-ios-audio" --port 27043 > "\${STAGE}/audio.log" 2>&1 < /dev/null &)
+fi
+
 if [ "\${SWITCH_MODE}" = "freeze" ]; then
     am kill-all 2>/dev/null || true
     FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
-        \$3 ~ /(ikernel|gpu-host|display-relay|oneos-ios-drm|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
+        \$3 ~ /(ikernel|gpu-host|display-relay|oneos-ios-drm|oneos-ios-audio|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
         \$2 ~ /^u0_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" { printf "%s ", \$1 }
     ')"
     [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
@@ -287,5 +315,32 @@ if [ -w /sys/class/lcd/panel/vrr_lfd ]; then
     echo "client=disp scope=normal fix=1" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
 fi
 
-"\${STAGE}/bin/oneos-ios-drm" --drm /dev/dri/card0 --port 27042
+"\${STAGE}/bin/oneos-ios-drm" --drm /dev/dri/card0 --port 27042 || true
 EOF
+
+# Launch the detached on-device supervisor and tail its log on the host.
+# Ctrl+C on the host signals oneos-ios-drm to exit cleanly; unplugging USB leaves
+# the detached supervisor running on the phone so Vol+ + Vol- always restores One UI.
+on_host_int() {
+    echo ""
+    echo "==> Requesting clean One UI restore on device..."
+    adb shell "su -c 'kill -TERM \$(pidof oneos-ios-drm 2>/dev/null || true) 2>/dev/null || true'" 2>/dev/null || true
+    sleep 2
+    exit 0
+}
+trap on_host_int INT TERM
+
+adb shell "chmod +x ${STAGE}/supervisor.sh && su -c '
+    rm -f ${STAGE}/switch.log ${STAGE}/supervisor.pid
+    setsid ${STAGE}/supervisor.sh > ${STAGE}/switch.log 2>&1 < /dev/null &
+    i=0
+    while [ ! -f ${STAGE}/switch.log ] && [ \$i -lt 50 ]; do sleep 0.1; i=\$((i+1)); done
+    tail -n +1 -f ${STAGE}/switch.log &
+    TPID=\$!
+    sleep 1
+    while [ -f ${STAGE}/supervisor.pid ] && kill -0 \$(cat ${STAGE}/supervisor.pid 2>/dev/null || echo 0) 2>/dev/null; do
+        sleep 0.5
+    done
+    sleep 0.3
+    kill \$TPID 2>/dev/null || true
+'" || true
