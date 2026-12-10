@@ -6,9 +6,9 @@ name: OneOS Build
 on:
   push:
     branches: [main]
-    paths: ['oneos/**', 'gpu/host/display_out.hpp', '.github/workflows/oneos-build.yml']
+    paths: ['oneos/**', 'gpu/host/display_out.hpp', 'kernel/**', '.github/workflows/oneos-build.yml']
   pull_request:
-    paths: ['oneos/**', 'gpu/host/display_out.hpp', '.github/workflows/oneos-build.yml']
+    paths: ['oneos/**', 'gpu/host/display_out.hpp', 'kernel/**', '.github/workflows/oneos-build.yml']
   workflow_dispatch:
 
 permissions:
