@@ -38,10 +38,6 @@ echo "==> Building oneos-turnip-exec..."
 "${CC}" -O2 -Wall -Wextra -Werror -static \
     "${SCRIPT_DIR}/src/oneos-turnip-exec.c" -o "${OUT}/oneos-turnip-exec"
 
-echo "==> Building display-relay..."
-"${CC}" -O2 -Wall -Wextra -Werror \
-    "${REPO_ROOT}/tools/display-relay.c" -o "${OUT}/display-relay"
-
 echo "==> Building oneos-ios-drm..."
 "${CC}" -O2 -Wall -Wextra -Wno-unused-parameter \
     "${SCRIPT_DIR}/src/oneos-ios-drm.c" -landroid -lnativewindow -o "${OUT}/oneos-ios-drm"
@@ -88,7 +84,7 @@ if [ "${SKIP_TURNIP}" = "0" ] && { [ "${BUILD_TURNIP}" = "1" ] || [ ! -f "${REPO
     ANDROID_NDK="${NDK}" bash "${SCRIPT_DIR}/turnip/build-turnip-android.sh"
 fi
 
-BUILT=("${OUT}/oneos-turnip-exec" "${OUT}/display-relay" "${OUT}/oneos-ios-drm")
+BUILT=("${OUT}/oneos-turnip-exec" "${OUT}/oneos-ios-drm")
 [ "${BUILD_GPU_HOST}" = "1" ] && BUILT+=("${OUT}/gpu-host")
 [ "${BUILD_IKERNEL}" = "1" ] && BUILT+=("${REPO_ROOT}/build/android/ikernel")
 [ "${SKIP_TURNIP}" = "0" ] && BUILT+=("${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so")

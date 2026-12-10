@@ -13,6 +13,7 @@
 
 #include "gpu.h"
 #include "hostlink.h"
+#include "iokit.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -37,7 +38,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+          "[--panel-port N] [--panel WxH[@PPI]] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] "
           "/guest/program [args...]\n");
   exit(2);
@@ -111,6 +112,15 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
+      unsigned pw = 0, ph = 0, ppi = 0;
+      const int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
+      if (n >= 2 && pw >= 320 && pw <= 4096 && ph >= 320 && ph <= 4096) {
+        iokit::g_panel_width = pw;
+        iokit::g_panel_height = ph;
+        if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
+      }
+    }
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its

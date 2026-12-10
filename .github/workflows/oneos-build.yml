@@ -39,4 +39,4 @@ jobs:
       - name: Build OneOS binaries and ikernel
         run: |
           bash oneos/build.sh --no-gpu-host --no-turnip
-          file build/oneos/bin/oneos-turnip-exec build/oneos/bin/display-relay build/oneos/bin/oneos-ios-drm build/android/ikernel
+          file build/oneos/bin/oneos-turnip-exec build/oneos/bin/oneos-ios-drm build/android/ikernel

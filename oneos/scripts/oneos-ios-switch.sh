@@ -54,7 +54,6 @@ done
 if [ "${PUSH}" = "1" ]; then
     adb shell "mkdir -p ${STAGE}/bin ${GPU_DIR}/turnip"
     adb push "${REPO_ROOT}/build/oneos/bin/oneos-turnip-exec" "${STAGE}/bin/" >/dev/null
-    adb push "${REPO_ROOT}/build/oneos/bin/display-relay" "${STAGE}/bin/" >/dev/null
     adb push "${REPO_ROOT}/build/oneos/bin/oneos-ios-drm" "${STAGE}/bin/" >/dev/null
     if [ -f "${REPO_ROOT}/build/oneos/bin/gpu-host" ]; then
         adb push "${REPO_ROOT}/build/oneos/bin/gpu-host" "${GPU_DIR}/bin/gpu-host" >/dev/null
@@ -66,7 +65,7 @@ if [ "${PUSH}" = "1" ]; then
     elif [ -f "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" ]; then
         adb push "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" "${GPU_DIR}/turnip/libvulkan_freedreno.so" >/dev/null
     fi
-    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/display-relay ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
+    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
     adb shell "chcon u:object_r:same_process_hal_file:s0 ${GPU_DIR}/turnip/libvulkan_freedreno.so 2>/dev/null || true"
 fi
 
@@ -118,6 +117,10 @@ restore_oneui() {
     if [ "\${KEEP_RUNNING}" != "1" ]; then
         kill_idroid
     fi
+    # Restore Samsung LTPO VRR/LFD back to dynamic normal behavior
+    if [ -w /sys/class/lcd/panel/vrr_lfd ]; then
+        echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
+    fi
     # Restore original SSRM CPU/GPU limits (falling back to unlocked -1/0 if unset)
     [ -w "\${CFL}" ] && echo "\${OLD_CPU_LIMIT:--1}" > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo "\${OLD_GPU_PWR:-0}" > "\${KGSL_PWR}" 2>/dev/null || true
@@ -141,17 +144,24 @@ restore_oneui() {
 }
 trap restore_oneui EXIT INT TERM HUP
 
+# If --push updated binaries on disk, restart any running iDroid processes so stale
+# (deleted) executables are never left running.
+if [ "${PUSH}" = "1" ]; then
+    kill_idroid
+    sleep 0.3
+fi
+
 # Start gpu-host (isolated Turnip KGSL mount namespace) + ikernel if not already running
 if ! pgrep -x gpu-host >/dev/null 2>&1; then
     kill_idroid
     sleep 0.5
     cd "\${GPU_DIR}"
     rm -f host.log
-    # Note: display-relay runs directly as root (no run-as, no Android iDroid APK required);
-    # reusing upstream's 1-file relay keeps our diff to gpu/host/display_out.hpp minimal.
+    # Direct abstract UNIX SEQPACKET connection (@idroid-display): no display-relay hop,
+    # no run-as, and zero dependency on an installed Android APK.
     (ONEOS_LINEAR_DISPLAY=1 HOME="\${GPU_DIR}" TMPDIR="\${GPU_DIR}/tmp" LD_LIBRARY_PATH="\${GPU_DIR}/lib" \
         setsid "\${STAGE}/bin/oneos-turnip-exec" "\${GPU_DIR}/turnip/libvulkan_freedreno.so" \
-        ./bin/gpu-host -v --display "\${STAGE}/bin/display-relay" --mode "${RES}" @idroid-gpu \
+        ./bin/gpu-host -v --display @idroid-display --mode "${RES}" @idroid-gpu \
         > host.log 2>&1 < /dev/null & echo \$! > host.pid)
     i=0
     until grep -q "listening on" host.log 2>/dev/null || [ \$i -ge 100 ]; do
@@ -164,6 +174,7 @@ if ! pgrep -x ikernel >/dev/null 2>&1; then
     cd "\${IDROID_DIR}"
     rm -f boot.log
     (setsid ./ikernel --root root --gpu @idroid-gpu --gpu-not cameracaptured \
+        --panel "${RES}" \
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 \
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 \
         --guest-env CA_DISABLE_COMPUTE_BLUR=1 \
@@ -268,6 +279,13 @@ if [ -n "\${COMPOSER_SVC}" ]; then
 fi
 
 [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
+
+# Unlock Samsung LTPO VRR/LFD before DRM modeset: clear any stale vid max=30 cap from
+# One UI and pin LFD to high refresh (fix=1) so the panel scans out at full 120 Hz.
+if [ -w /sys/class/lcd/panel/vrr_lfd ]; then
+    echo "client=vid scope=normal max=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
+    echo "client=disp scope=normal fix=1" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
+fi
 
 "\${STAGE}/bin/oneos-ios-drm" --drm /dev/dri/card0 --port 27042
 EOF

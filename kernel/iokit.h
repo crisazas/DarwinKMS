@@ -8,6 +8,12 @@
 
 namespace idroid::iokit {
 
+// Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
+// (defaults to iPhone14,7: 1170 x 2532 at 460 ppi; overridable with --panel WxH[@PPI]).
+extern uint32_t g_panel_width;
+extern uint32_t g_panel_height;
+extern uint32_t g_panel_ppi;
+
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.
 bool serve(mig::Kobj kind, const mig::Request& rq, mig::ReplySpec& out);

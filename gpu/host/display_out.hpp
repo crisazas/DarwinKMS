@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -181,37 +182,65 @@ class DisplayOut {
     showing_ = false;
   }
 
-  // The relay, for as long as it lives, again and again: the app may come and go.
+  // The display peer, for as long as it lives, again and again: the app/DRM host may come and go.
+  // When relay_ begins with '@' (e.g. "@idroid-display"), connect directly to the abstract
+  // AF_UNIX SEQPACKET socket without spawning an external relay process.
   void link_loop() {
     for (;;) {
-      int sv[2];
-      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
-        say_("the display: no socket pair (%s)", strerror(errno));
-        return;
-      }
-      const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
-      const pid_t pid = fork();
-      if (pid == 0) {
-        fcntl(sv[1], F_SETFD, 0);
-        for (int fd = 3; fd < 1024; ++fd)
-          if (fd != sv[1]) close(fd);
-        execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-      }
-      close(sv[1]);
-      if (pid < 0) {
-        close(sv[0]);
-        say_("the display: no relay (%s)", strerror(errno));
-        return;
+      int fd = -1;
+      pid_t pid = -1;
+      if (!relay_.empty() && relay_[0] == '@') {
+        fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+          say_("the display: no abstract socket (%s)", strerror(errno));
+          return;
+        }
+        struct sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        const size_t n = relay_.size() - 1;
+        if (n == 0 || n >= sizeof(sa.sun_path) - 1) {
+          close(fd);
+          say_("the display: invalid abstract socket name (%s)", relay_.c_str());
+          return;
+        }
+        memcpy(sa.sun_path + 1, relay_.data() + 1, n);
+        const socklen_t len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+        if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), len) != 0) {
+          close(fd);
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+          continue;
+        }
+      } else {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+          say_("the display: no socket pair (%s)", strerror(errno));
+          return;
+        }
+        const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
+        pid = fork();
+        if (pid == 0) {
+          fcntl(sv[1], F_SETFD, 0);
+          for (int i = 3; i < 1024; ++i)
+            if (i != sv[1]) close(i);
+          execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+          _exit(127);
+        }
+        close(sv[1]);
+        if (pid < 0) {
+          close(sv[0]);
+          say_("the display: no relay (%s)", strerror(errno));
+          return;
+        }
+        fd = sv[0];
       }
       {
         std::lock_guard<std::mutex> hold(lock_);
-        link_ = sv[0];
+        link_ = fd;
       }
       for (;;) {
         DisplayPacket p;
         ssize_t n;
-        do n = recv(sv[0], &p, sizeof p, 0);
+        do n = recv(fd, &p, sizeof p, 0);
         while (n < 0 && errno == EINTR);
         if (n != static_cast<ssize_t>(sizeof p)) break;
         std::lock_guard<std::mutex> hold(lock_);
@@ -235,15 +264,17 @@ class DisplayOut {
         link_ = -1;
         forget_link();
       }
-      close(sv[0]);
-      int status = 0;
-      waitpid(pid, &status, 0);
-      // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
-      // that cannot run, or run-as refusing the package.
-      if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
-        say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
-            status);
-        return;
+      close(fd);
+      if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
+        // that cannot run, or run-as refusing the package.
+        if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
+          say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
+              status);
+          return;
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }

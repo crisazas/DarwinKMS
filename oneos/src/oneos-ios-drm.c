@@ -100,13 +100,213 @@ typedef struct {
     int fd;
     uint32_t conn_id;
     uint32_t crtc_id;
+    uint32_t crtc_idx;
+    uint32_t plane_id;
+    uint32_t mode_blob_id;
+    /* Atomic KMS property IDs (0 if unavailable) */
+    bool atomic;
+    bool use_in_fence;
+    bool supports_ubwc_mod;
+    uint32_t prop_conn_crtc_id;
+    uint32_t prop_crtc_active;
+    uint32_t prop_crtc_mode_id;
+    uint32_t prop_plane_fb_id;
+    uint32_t prop_plane_crtc_id;
+    uint32_t prop_plane_src_x, prop_plane_src_y, prop_plane_src_w, prop_plane_src_h;
+    uint32_t prop_plane_crtc_x, prop_plane_crtc_y, prop_plane_crtc_w, prop_plane_crtc_h;
+    uint32_t prop_plane_in_fence_fd;
     struct drm_mode_modeinfo mode;
+    struct drm_mode_modeinfo alt_mode;
+    bool has_alt_mode;
     uint32_t w, h;
     dumb_buf_t dumb[2];
     int dumb_idx;
     ahb_slot_t slots[MAX_AHB_SLOTS];
     int nslots;
 } kms_t;
+
+static uint32_t drm_find_prop(int fd, uint32_t obj_id, uint32_t obj_type, const char *want, uint64_t *val_out) {
+    struct drm_mode_obj_get_properties op = {.obj_id = obj_id, .obj_type = obj_type};
+    if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) < 0 || !op.count_props) return 0;
+    uint32_t *pids = calloc(op.count_props, sizeof(uint32_t));
+    uint64_t *pvals = calloc(op.count_props, sizeof(uint64_t));
+    uint32_t found = 0;
+    op.props_ptr = (uint64_t)(uintptr_t)pids;
+    op.prop_values_ptr = (uint64_t)(uintptr_t)pvals;
+    if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) == 0) {
+        for (uint32_t i = 0; i < op.count_props; i++) {
+            struct drm_mode_get_property gp = {.prop_id = pids[i]};
+            if (xioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && !strcmp(gp.name, want)) {
+                found = pids[i];
+                if (val_out) *val_out = pvals[i];
+                break;
+            }
+        }
+    }
+    free(pids);
+    free(pvals);
+    return found;
+}
+
+static bool drm_plane_has_modifier(int fd, uint32_t plane_id, uint64_t want_mod) {
+    uint64_t blob_id = 0;
+    if (!drm_find_prop(fd, plane_id, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", &blob_id) || !blob_id)
+        return false;
+    struct drm_mode_get_blob blob = {.blob_id = (uint32_t)blob_id};
+    if (xioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0 || blob.length < sizeof(struct drm_format_modifier_blob))
+        return false;
+    uint8_t *buf = calloc(1, blob.length);
+    blob.data = (uint64_t)(uintptr_t)buf;
+    bool hit = false;
+    if (xioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) == 0) {
+        struct drm_format_modifier_blob *hdr = (struct drm_format_modifier_blob *)buf;
+        struct drm_format_modifier *mods = (struct drm_format_modifier *)(buf + hdr->modifiers_offset);
+        for (uint32_t m = 0; m < hdr->count_modifiers; m++) {
+            if (mods[m].modifier == want_mod) { hit = true; break; }
+        }
+    }
+    free(buf);
+    return hit;
+}
+
+static int kms_atomic_init(kms_t *k) {
+    struct drm_set_client_cap cap_u = {DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1};
+    struct drm_set_client_cap cap_a = {DRM_CLIENT_CAP_ATOMIC, 1};
+    if (xioctl(k->fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_u) < 0 ||
+        xioctl(k->fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_a) < 0) {
+        return -1;
+    }
+
+    struct drm_mode_get_plane_res pr = {0};
+    if (xioctl(k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) < 0 || !pr.count_planes) return -1;
+    uint32_t *planes = calloc(pr.count_planes, sizeof(uint32_t));
+    pr.plane_id_ptr = (uint64_t)(uintptr_t)planes;
+    if (xioctl(k->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) < 0) { free(planes); return -1; }
+
+    uint32_t best_plane = 0;
+    for (uint32_t i = 0; i < pr.count_planes; i++) {
+        struct drm_mode_get_plane pl = {.plane_id = planes[i]};
+        if (xioctl(k->fd, DRM_IOCTL_MODE_GETPLANE, &pl) < 0) continue;
+        if (!(pl.possible_crtcs & (1u << k->crtc_idx))) continue;
+        uint64_t ptype = 0;
+        if (!drm_find_prop(k->fd, pl.plane_id, DRM_MODE_OBJECT_PLANE, "type", &ptype)) continue;
+        if (ptype != 1 /* DRM_PLANE_TYPE_PRIMARY */) continue;
+        if (!best_plane || pl.crtc_id == k->crtc_id) {
+            best_plane = pl.plane_id;
+            if (pl.crtc_id == k->crtc_id) break;
+        }
+    }
+    free(planes);
+    if (!best_plane) return -1;
+
+    k->plane_id = best_plane;
+    k->prop_conn_crtc_id = drm_find_prop(k->fd, k->conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", NULL);
+    k->prop_crtc_active  = drm_find_prop(k->fd, k->crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", NULL);
+    k->prop_crtc_mode_id = drm_find_prop(k->fd, k->crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID", NULL);
+    k->prop_plane_fb_id  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
+    k->prop_plane_crtc_id = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
+    k->prop_plane_src_x  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X", NULL);
+    k->prop_plane_src_y  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y", NULL);
+    k->prop_plane_src_w  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W", NULL);
+    k->prop_plane_src_h  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H", NULL);
+    k->prop_plane_crtc_x = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X", NULL);
+    k->prop_plane_crtc_y = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y", NULL);
+    k->prop_plane_crtc_w = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W", NULL);
+    k->prop_plane_crtc_h = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H", NULL);
+    k->prop_plane_in_fence_fd = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD", NULL);
+
+    if (!k->prop_conn_crtc_id || !k->prop_crtc_active || !k->prop_crtc_mode_id ||
+        !k->prop_plane_fb_id || !k->prop_plane_crtc_id ||
+        !k->prop_plane_src_w || !k->prop_plane_src_h ||
+        !k->prop_plane_crtc_w || !k->prop_plane_crtc_h) {
+        return -1;
+    }
+
+    /* Check whether the primary plane advertises QCOM UBWC (5<<56 | 1) in IN_FORMATS. */
+    k->supports_ubwc_mod = drm_plane_has_modifier(k->fd, k->plane_id, ((5ULL << 56) | 1ULL));
+
+    /* Force a real panel timing transition (e.g. 60Hz -> 120Hz) if an alternate refresh
+     * mode exists at the same resolution, so Qualcomm SDE / Samsung LTPO panels always
+     * execute dsi_panel_switch_mode() even if DRM's cached MODE_ID already matched 120Hz
+     * while the DDI was still idling at 30HS/60HS. */
+    if (k->has_alt_mode) {
+        struct drm_mode_create_blob alt_cb = {
+            .data = (uint64_t)(uintptr_t)&k->alt_mode,
+            .length = sizeof(k->alt_mode),
+        };
+        if (xioctl(k->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &alt_cb) == 0) {
+            uint32_t a_objs[3] = {k->conn_id, k->crtc_id, k->plane_id};
+            uint32_t a_counts[3] = {1, 2, 10};
+            uint32_t a_props[13] = {
+                k->prop_conn_crtc_id,
+                k->prop_crtc_active, k->prop_crtc_mode_id,
+                k->prop_plane_crtc_id, k->prop_plane_fb_id,
+                k->prop_plane_src_x, k->prop_plane_src_y, k->prop_plane_src_w, k->prop_plane_src_h,
+                k->prop_plane_crtc_x, k->prop_plane_crtc_y, k->prop_plane_crtc_w, k->prop_plane_crtc_h,
+            };
+            uint64_t a_vals[13] = {
+                k->crtc_id,
+                1, alt_cb.blob_id,
+                k->crtc_id, k->dumb[0].fb_id,
+                0, 0, (uint64_t)k->w << 16, (uint64_t)k->h << 16,
+                0, 0, k->w, k->h,
+            };
+            struct drm_mode_atomic areq = {0};
+            areq.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+            areq.count_objs = 3;
+            areq.objs_ptr = (uint64_t)(uintptr_t)a_objs;
+            areq.count_props_ptr = (uint64_t)(uintptr_t)a_counts;
+            areq.props_ptr = (uint64_t)(uintptr_t)a_props;
+            areq.prop_values_ptr = (uint64_t)(uintptr_t)a_vals;
+            (void)xioctl(k->fd, DRM_IOCTL_MODE_ATOMIC, &areq);
+            struct drm_mode_destroy_blob adb = {.blob_id = alt_cb.blob_id};
+            xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &adb);
+        }
+    }
+
+    struct drm_mode_create_blob cb = {
+        .data = (uint64_t)(uintptr_t)&k->mode,
+        .length = sizeof(k->mode),
+    };
+    if (xioctl(k->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb) < 0) return -1;
+    k->mode_blob_id = cb.blob_id;
+
+    uint32_t objs[3] = {k->conn_id, k->crtc_id, k->plane_id};
+    uint32_t counts[3] = {1, 2, 10};
+    uint32_t props[13] = {
+        k->prop_conn_crtc_id,
+        k->prop_crtc_active, k->prop_crtc_mode_id,
+        k->prop_plane_crtc_id, k->prop_plane_fb_id,
+        k->prop_plane_src_x, k->prop_plane_src_y, k->prop_plane_src_w, k->prop_plane_src_h,
+        k->prop_plane_crtc_x, k->prop_plane_crtc_y, k->prop_plane_crtc_w, k->prop_plane_crtc_h,
+    };
+    uint64_t vals[13] = {
+        k->crtc_id,
+        1, k->mode_blob_id,
+        k->crtc_id, k->dumb[0].fb_id,
+        0, 0, (uint64_t)k->w << 16, (uint64_t)k->h << 16,
+        0, 0, k->w, k->h,
+    };
+    struct drm_mode_atomic req = {0};
+    req.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+    req.count_objs = 3;
+    req.objs_ptr = (uint64_t)(uintptr_t)objs;
+    req.count_props_ptr = (uint64_t)(uintptr_t)counts;
+    req.props_ptr = (uint64_t)(uintptr_t)props;
+    req.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+    if (xioctl(k->fd, DRM_IOCTL_MODE_ATOMIC, &req) < 0) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: Atomic modeset failed (%s), falling back to legacy KMS\n", strerror(errno));
+        struct drm_mode_destroy_blob db = {.blob_id = k->mode_blob_id};
+        xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db);
+        k->mode_blob_id = 0;
+        return -1;
+    }
+    k->atomic = true;
+    /* Hardware IN_FENCE_FD is opt-in (ONEOS_DRM_IN_FENCE=1); waiting the GPU fence before
+     * committing prevents partial-frame flicker on Qualcomm SDE CMD-mode panels. */
+    k->use_in_fence = (k->prop_plane_in_fence_fd != 0 && getenv("ONEOS_DRM_IN_FENCE") != NULL);
+    return 0;
+}
 
 static int dumb_create(int fd, uint32_t w, uint32_t h, dumb_buf_t *b) {
     struct drm_mode_create_dumb creq = {0};
@@ -201,8 +401,10 @@ static int kms_init(kms_t *k, const char *dev_path) {
     }
 
     int best_prio = -1;
-    uint32_t best_conn = 0, best_crtc = 0;
+    uint32_t best_conn = 0, best_crtc = 0, best_crtc_idx = 0;
     struct drm_mode_modeinfo best_mode = {0};
+    struct drm_mode_modeinfo alt_mode = {0};
+    bool has_alt_mode = false;
 
     for (uint32_t i = 0; i < res.count_connectors; i++) {
         struct drm_mode_get_connector c = {.connector_id = conns[i]};
@@ -246,6 +448,9 @@ static int kms_init(kms_t *k, const char *dev_path) {
             best_prio = prio;
             best_conn = c.connector_id;
             best_crtc = crtc_id;
+            for (uint32_t ci = 0; ci < res.count_crtcs; ci++) {
+                if (crtcs[ci] == crtc_id) { best_crtc_idx = ci; break; }
+            }
             /* First identify the preferred native resolution, then pick the highest
              * refresh rate at that native resolution (avoids picking non-native modes). */
             struct drm_mode_modeinfo pref = modes[0];
@@ -263,6 +468,16 @@ static int kms_init(kms_t *k, const char *dev_path) {
                     best_mode = modes[mi];
                 }
             }
+            has_alt_mode = false;
+            for (uint32_t mi = 0; mi < c.count_modes; mi++) {
+                if (modes[mi].hdisplay == best_mode.hdisplay &&
+                    modes[mi].vdisplay == best_mode.vdisplay &&
+                    modes[mi].vrefresh != best_mode.vrefresh) {
+                    alt_mode = modes[mi];
+                    has_alt_mode = true;
+                    break;
+                }
+            }
         }
         free(modes); free(cencs); free(props); free(pvals);
     }
@@ -275,7 +490,10 @@ static int kms_init(kms_t *k, const char *dev_path) {
 
     k->conn_id = best_conn;
     k->crtc_id = best_crtc;
+    k->crtc_idx = best_crtc_idx;
     k->mode = best_mode;
+    k->alt_mode = alt_mode;
+    k->has_alt_mode = has_alt_mode;
     k->w = best_mode.hdisplay;
     k->h = best_mode.vdisplay;
 
@@ -285,23 +503,68 @@ static int kms_init(kms_t *k, const char *dev_path) {
         return -1;
     }
 
-    struct drm_mode_crtc crtc = {0};
-    crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&k->conn_id;
-    crtc.count_connectors = 1;
-    crtc.crtc_id = k->crtc_id;
-    crtc.fb_id = k->dumb[0].fb_id;
-    crtc.mode_valid = 1;
-    crtc.mode = k->mode;
-    if (xioctl(k->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
-        perror("SETCRTC");
-        return -1;
+    if (kms_atomic_init(k) < 0) {
+        struct drm_mode_crtc crtc = {0};
+        crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&k->conn_id;
+        crtc.count_connectors = 1;
+        crtc.crtc_id = k->crtc_id;
+        crtc.fb_id = k->dumb[0].fb_id;
+        crtc.mode_valid = 1;
+        crtc.mode = k->mode;
+        if (xioctl(k->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+            perror("SETCRTC");
+            return -1;
+        }
     }
-    fprintf(stderr, "[oneos-ios-drm] Active DRM output: conn=%u crtc=%u mode=%ux%u@%uHz\n",
-            k->conn_id, k->crtc_id, k->w, k->h, k->mode.vrefresh);
+    fprintf(stderr, "[oneos-ios-drm] Active DRM output: conn=%u crtc=%u plane=%u mode=%ux%u@%uHz atomic=%d in_fence=%d ubwc_mod=%d\n",
+            k->conn_id, k->crtc_id, k->plane_id, k->w, k->h, k->mode.vrefresh,
+            k->atomic ? 1 : 0, k->prop_plane_in_fence_fd ? 1 : 0, k->supports_ubwc_mod ? 1 : 0);
     return 0;
 }
 
-static int kms_flip_fb(kms_t *k, uint32_t fb_id, bool use_event) {
+/* Present fb_id, taking ownership of in_fence_fd (always closes it if >= 0).
+ * Returns 1 if an async page-flip event is pending, 0 if presentation completed synchronously. */
+static int kms_flip_fb(kms_t *k, uint32_t fb_id, int in_fence_fd, bool use_event) {
+    if (in_fence_fd >= 0 && !(k->atomic && k->use_in_fence)) {
+        struct pollfd fp = {in_fence_fd, POLLIN, 0};
+        poll(&fp, 1, 200);
+        close(in_fence_fd);
+        in_fence_fd = -1;
+    }
+
+    if (k->atomic && k->plane_id && k->prop_plane_fb_id) {
+        uint32_t objs[1] = {k->plane_id};
+        uint32_t props[2];
+        uint64_t vals[2];
+        uint32_t nprops = 0;
+        props[nprops] = k->prop_plane_fb_id;
+        vals[nprops++] = fb_id;
+        if (in_fence_fd >= 0 && k->use_in_fence) {
+            props[nprops] = k->prop_plane_in_fence_fd;
+            vals[nprops++] = (uint64_t)in_fence_fd;
+        }
+        uint32_t counts[1] = {nprops};
+        struct drm_mode_atomic req = {0};
+        req.flags = use_event ? (DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT) : 0;
+        req.count_objs = 1;
+        req.objs_ptr = (uint64_t)(uintptr_t)objs;
+        req.count_props_ptr = (uint64_t)(uintptr_t)counts;
+        req.props_ptr = (uint64_t)(uintptr_t)props;
+        req.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+        int rc = xioctl(k->fd, DRM_IOCTL_MODE_ATOMIC, &req);
+        if (rc == 0) {
+            if (in_fence_fd >= 0) close(in_fence_fd);
+            return use_event ? 1 : 0;
+        }
+        /* Atomic failed (e.g. fence/EBUSY): fall back to waiting fence + legacy flip */
+    }
+
+    if (in_fence_fd >= 0) {
+        struct pollfd fp = {in_fence_fd, POLLIN, 0};
+        poll(&fp, 1, 200);
+        close(in_fence_fd);
+    }
+
     struct drm_mode_crtc_page_flip pf = {0};
     pf.crtc_id = k->crtc_id;
     pf.fb_id = fb_id;
@@ -328,7 +591,7 @@ static int kms_flip_fb(kms_t *k, uint32_t fb_id, bool use_event) {
 }
 
 static void kms_present_fb(kms_t *k, uint32_t fb_id) {
-    (void)kms_flip_fb(k, fb_id, false);
+    (void)kms_flip_fb(k, fb_id, -1, false);
 }
 
 static void kms_close(kms_t *k) {
@@ -336,6 +599,11 @@ static void kms_close(kms_t *k) {
         ahb_slots_clear(k);
         dumb_destroy(k->fd, &k->dumb[0]);
         dumb_destroy(k->fd, &k->dumb[1]);
+        if (k->mode_blob_id) {
+            struct drm_mode_destroy_blob db = {.blob_id = k->mode_blob_id};
+            xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db);
+            k->mode_blob_id = 0;
+        }
         xioctl(k->fd, DRM_IOCTL_DROP_MASTER, NULL);
         close(k->fd);
         k->fd = -1;
@@ -524,6 +792,7 @@ typedef enum { EV_NONE = 0, EV_TOUCH, EV_KEYS } ev_kind_t;
 typedef struct {
     int fd;
     ev_kind_t kind;
+    bool mono_clock;
     int32_t min_x, max_x, min_y, max_y;
     int slot;
     int32_t tid[MAX_SLOTS];
@@ -602,6 +871,8 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
         e->kind = kind;
         for (int s = 0; s < MAX_SLOTS; s++) { e->tid[s] = -1; e->prev_tid[s] = -1; }
         if (kind == EV_TOUCH) {
+            int clk = CLOCK_MONOTONIC;
+            e->mono_clock = (ioctl(fd, EVIOCSCLOCKID, &clk) == 0);
             struct input_absinfo ax = {0}, ay = {0};
             ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax);
             ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay);
@@ -637,12 +908,14 @@ int main(int argc, char **argv) {
 
     int disp_fd = -1;
     int host_fd = -1;
+    uint32_t prev_shown_seq = 0;
     uint32_t shown_seq = 0;
     uint32_t inflight_seq = 0;
     bool flip_pending = false;
     uint64_t flip_sent_ms = 0;
     ahb_slot_t *queued_slot = NULL;
     uint32_t queued_seq = 0;
+    int queued_fence_fd = -1;
     uint64_t last_host_try = 0;
     bool vol_up = false, vol_down = false, chord_active = false;
     uint64_t chord_start = 0;
@@ -689,24 +962,30 @@ int main(int argc, char **argv) {
         }
         if (flip_done) {
             flip_pending = false;
-            if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
+            /* Keep a 1-frame release delay so Turnip never overwrites a buffer while
+             * Qualcomm SDE CMD-mode panel DMA is still finishing scanout. */
+            if (prev_shown_seq) display_send_pkt(disp_fd, kDisplayReleased, prev_shown_seq, 0, 0, 0);
+            prev_shown_seq = shown_seq;
             shown_seq = inflight_seq;
             inflight_seq = 0;
             frames++;
             uint64_t t = now_ms();
             if (t - fps_t0 >= 2000) {
-                fprintf(stderr, "[oneos-ios-drm] %.1f fps (%llu frames, async_flip=1)\n",
-                        frames * 1000.0 / (t - fps_t0), (unsigned long long)frames);
+                fprintf(stderr, "[oneos-ios-drm] %.1f fps (%llu frames, %s)\n",
+                        frames * 1000.0 / (t - fps_t0), (unsigned long long)frames,
+                        kms.atomic ? (kms.use_in_fence ? "atomic+in_fence" : "atomic+fence_wait") : "async_flip=1");
                 frames = 0;
                 fps_t0 = t;
             }
             if (queued_slot) {
                 ahb_slot_t *qs = queued_slot;
                 uint32_t qseq = queued_seq;
+                int qfence = queued_fence_fd;
                 queued_slot = NULL;
                 queued_seq = 0;
+                queued_fence_fd = -1;
                 if (qs->zero_copy && qs->fb_id) {
-                    if (kms_flip_fb(&kms, qs->fb_id, true) == 1) {
+                    if (kms_flip_fb(&kms, qs->fb_id, qfence, true) == 1) {
                         flip_pending = true;
                         flip_sent_ms = now_ms();
                         inflight_seq = qseq;
@@ -716,6 +995,11 @@ int main(int argc, char **argv) {
                         frames++;
                     }
                 } else {
+                    if (qfence >= 0) {
+                        struct pollfd fp = {qfence, POLLIN, 0};
+                        poll(&fp, 1, 200);
+                        close(qfence);
+                    }
                     kms_present_ahb(&kms, qs);
                     if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
                     shown_seq = qseq;
@@ -724,11 +1008,16 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Accept @idroid-display connection from gpu-host's display-relay (non-blocking!) */
+        /* Accept @idroid-display connection from gpu-host (non-blocking!) */
         if (pfds[idx_listen].revents & POLLIN) {
             int c = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (c >= 0) {
-                if (disp_fd >= 0) { close(disp_fd); ahb_slots_clear(&kms); shown_seq = 0; inflight_seq = 0; queued_slot = NULL; queued_seq = 0; flip_pending = false; }
+                if (disp_fd >= 0) {
+                    close(disp_fd);
+                    ahb_slots_clear(&kms);
+                    if (queued_fence_fd >= 0) { close(queued_fence_fd); queued_fence_fd = -1; }
+                    prev_shown_seq = 0; shown_seq = 0; inflight_seq = 0; queued_slot = NULL; queued_seq = 0; flip_pending = false;
+                }
                 disp_fd = c;
                 display_send_pkt(disp_fd, kDisplayShowing, 1, 0, 0, 0);
                 fprintf(stderr, "[oneos-ios-drm] Connected @idroid-display client\n");
@@ -761,7 +1050,8 @@ int main(int argc, char **argv) {
                     close(disp_fd);
                     disp_fd = -1;
                     ahb_slots_clear(&kms);
-                    shown_seq = 0; inflight_seq = 0; queued_slot = NULL; queued_seq = 0; flip_pending = false;
+                    if (queued_fence_fd >= 0) { close(queued_fence_fd); queued_fence_fd = -1; }
+                    prev_shown_seq = 0; shown_seq = 0; inflight_seq = 0; queued_slot = NULL; queued_seq = 0; flip_pending = false;
                 } else if (p.magic == kDisplayBuffer) {
                     if (fence_fd >= 0) close(fence_fd);
                     uint64_t id = (uint64_t)p.a | ((uint64_t)p.b << 32);
@@ -778,11 +1068,6 @@ int main(int argc, char **argv) {
                 } else if (p.magic == kDisplayFrame) {
                     uint64_t id = (uint64_t)p.a | ((uint64_t)p.b << 32);
                     uint32_t seq = p.c;
-                    if (fence_fd >= 0) {
-                        struct pollfd fp = {fence_fd, POLLIN, 0};
-                        poll(&fp, 1, 200);
-                        close(fence_fd);
-                    }
                     ahb_slot_t *s = NULL;
                     for (int i = 0; i < kms.nslots; i++) {
                         if (kms.slots[i].id == id) { s = &kms.slots[i]; break; }
@@ -790,10 +1075,14 @@ int main(int argc, char **argv) {
                     if (s) {
                         if (flip_pending) {
                             if (queued_seq) display_send_pkt(disp_fd, kDisplayReleased, queued_seq, 0, 0, 0);
+                            if (queued_fence_fd >= 0) close(queued_fence_fd);
                             queued_slot = s;
                             queued_seq = seq;
+                            queued_fence_fd = fence_fd;
                         } else if (s->zero_copy && s->fb_id) {
-                            if (kms_flip_fb(&kms, s->fb_id, true) == 1) {
+                            /* Hand fence_fd directly to kernel via DRM Atomic IN_FENCE_FD
+                             * (no userspace CPU poll on the Atomic path). */
+                            if (kms_flip_fb(&kms, s->fb_id, fence_fd, true) == 1) {
                                 flip_pending = true;
                                 flip_sent_ms = now_ms();
                                 inflight_seq = seq;
@@ -803,12 +1092,18 @@ int main(int argc, char **argv) {
                                 frames++;
                             }
                         } else {
+                            if (fence_fd >= 0) {
+                                struct pollfd fp = {fence_fd, POLLIN, 0};
+                                poll(&fp, 1, 200);
+                                close(fence_fd);
+                            }
                             kms_present_ahb(&kms, s);
                             if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
                             shown_seq = seq;
                             frames++;
                         }
                     } else {
+                        if (fence_fd >= 0) close(fence_fd);
                         display_send_pkt(disp_fd, kDisplayReleased, seq, 0, 0, 0);
                     }
                 } else {
@@ -895,7 +1190,14 @@ int main(int argc, char **argv) {
                             if (e->dirty[s]) { any = true; break; }
                         }
                         if (any) {
-                            hostlink_send_time(host_fd, now_ns());
+                            /* Use the exact kernel CLOCK_MONOTONIC event timestamp when EVIOCSCLOCKID
+                             * succeeded, preserving true hardware touch velocity for 120Hz scrolling. */
+                            uint64_t ev_ns = 0;
+                            if (e->mono_clock) {
+                                ev_ns = (uint64_t)ev.time.tv_sec * 1000000000ULL +
+                                        (uint64_t)ev.time.tv_usec * 1000ULL;
+                            }
+                            hostlink_send_time(host_fd, ev_ns ? ev_ns : now_ns());
                             float dx = (float)(e->max_x - e->min_x);
                             float dy = (float)(e->max_y - e->min_y);
                             for (int s = 0; s < MAX_SLOTS; s++) {
@@ -931,6 +1233,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (queued_fence_fd >= 0) close(queued_fence_fd);
     if (disp_fd >= 0) {
         display_send_pkt(disp_fd, kDisplayShowing, 0, 0, 0, 0);
         close(disp_fd);
