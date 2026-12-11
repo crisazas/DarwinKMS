@@ -2,7 +2,10 @@
 
 #include "proc.h"
 
+#include "battery.h"
 #include "gpu.h"
+#include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -43,6 +46,19 @@ namespace {
 namespace d = idroid::darwin;
 constexpr int kMaxProcs = 512;
 
+pid_t fork_guest() {
+  battery::before_fork();
+  hostlink::battery_before_fork();
+  hostlink::volume_before_fork();
+  pid_t child = ::fork();
+  const int saved_errno = errno;
+  hostlink::volume_after_fork(child == 0);
+  hostlink::battery_after_fork(child == 0);
+  battery::after_fork(child == 0);
+  errno = saved_errno;
+  return child;
+}
+
 struct Proc {
   bool used;
   bool exited;
@@ -56,6 +72,7 @@ struct Proc {
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   char path[256];
+  char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   bool task_gone;                 // its task (port space) has been destroyed
@@ -75,6 +92,13 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// p_comm as XNU sets it at exec: the last component of the full path, before `path` may
+// cut it off.
+void set_comm(Proc& p, const char* full_path) {
+  const char* base = strrchr(full_path, '/');
+  snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
+}
 
 // An exec of a running process (not a spawned child's first image): NOTE_EXEC.
 void note_exec() {
@@ -241,6 +265,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
+  set_comm(self(), path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -251,7 +276,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
-  loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -494,13 +519,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     snprintf(p.path, sizeof p.path, "%s", gpath);
+    set_comm(p, gpath);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
   if (pa) {
     int count;
     memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
-    for (int i = 0; i < count && i < 64; ++i) {
+    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
       const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
       int type, which;
       uint32_t port;
@@ -514,7 +540,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  pid_t host = setexec ? 0 : ::fork();
+  pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) return trap::Sys::fail(d::err(errno));
   if (host > 0) {
     {
@@ -615,10 +641,11 @@ trap::Sys fork() {
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
+    memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
     shm::wake_all(&g->events);
   }
-  pid_t host = ::fork();
+  pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
     shm::Hold h(g->lock);
@@ -728,7 +755,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->persona : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  return p->persona;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -859,6 +888,17 @@ int32_t ppid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p ? p->ppid : -1;
+}
+
+bool info_of_pid(int32_t pid, Info* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  memcpy(out->comm, p->comm, sizeof out->comm);
+  out->ppid = p->ppid;
+  out->cred = p->cred;
+  out->exited = p->exited;
+  return true;
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }

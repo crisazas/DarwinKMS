@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
-// with host counts for CPUs and memory.
+// with host counts for CPUs and memory, and the device and system of the root (identity.h).
 #include <sys/sysinfo.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstring>
 #include <ctime>
 
 #include "darwin.h"
+#include "identity.h"
 #include "log.h"
+#include "memobj.h"
+#include "proc.h"
 #include "trap.h"
+#include "vm.h"
 
 namespace idroid::trap {
+Sys resolve4(const uint64_t* a);
 namespace {
 
 namespace d = idroid::darwin;
@@ -54,21 +60,21 @@ const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
-    {"kern.version", {1, 4}, [] { return str("Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110"); }},
+    {"kern.version", {1, 4}, [] { return str(identity::get().kern_version); }},
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
     {"kern.maxproc", {1, 6}, [] { return i32(2000); }},
     {"kern.maxfiles", {1, 7}, [] { return i32(150000); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
-    {"kern.hostname", {1, 10}, [] { return str("iPhone"); }},
+    {"kern.hostname", {1, 10}, [] { return str(identity::get().hostname); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
-    {"kern.osversion", {1, 65}, [] { return str("24B156"); }},
-    {"kern.osproductversion", {0}, [] { return str("27.2.1"); }},
-    {"kern.osproductversioncompat", {0}, [] { return str("27.2.1"); }},
+    {"kern.osversion", {1, 65}, [] { return str(identity::get().os_build); }},
+    {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
+    {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
     {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
@@ -97,8 +103,8 @@ const Entry kEntries[] = {
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
-    {"hw.target", {0}, [] { return str("D27AP"); }},
-    {"hw.jetsam_properties_product_type", {0}, [] { return str("D27"); }},
+    {"hw.target", {0}, [] { return str(identity::get().board); }},
+    {"hw.jetsam_properties_product_type", {0}, [] { return str(identity::get().target_type); }},
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -107,8 +113,8 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(80); }},
-    {"hw.machine", {6, 1}, [] { return str("iPhone14,7"); }},
-    {"hw.model", {6, 2}, [] { return str("D27AP"); }},
+    {"hw.machine", {6, 1}, [] { return str(identity::get().machine); }},
+    {"hw.model", {6, 2}, [] { return str(identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
@@ -132,8 +138,8 @@ const Entry kEntries[] = {
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
-    {"hw.targettype", {0}, [] { return str("D27"); }},
-    {"hw.product", {0}, [] { return str("iPhone14,7"); }},
+    {"hw.targettype", {0}, [] { return str(identity::get().target_type); }},
+    {"hw.product", {0}, [] { return str(identity::get().machine); }},
     {"hw.nperflevels", {0}, [] { return i32(1); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
@@ -214,6 +220,8 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
+constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
+constexpr char kResolve4Name[] = "net.idroid.resolve4";
 Dyn g_dyn[64];
 int g_ndyn;
 
@@ -238,6 +246,68 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
 
 }  // namespace
 
+// The guest's memory as XNU's copyin/copyout reach it: an address not mapped (writable, for
+// a write) is EFAULT for the caller, not a fault in ikernel. A copy-on-write snapshot is
+// write-protected until written (memobj::prepare_write).
+// Only the guest's range counts: ikernel's own memory is mapped in the same process.
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  auto write = [&] { return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n); };
+  return write() || (memobj::prepare_write(dst, n) && write());
+}
+
+namespace {
+
+// KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
+// Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
+// as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
+// the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
+// A pid not in the table reads as no process: length 0.
+Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  constexpr size_t kSize = 648;
+  proc::Info info;
+  uint64_t len = proc::info_of_pid(pid, &info) ? kSize : 0;
+  if (oldp && len) {
+    uint64_t cap;
+    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+    if (cap < kSize) {
+      len = 0;
+      if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+      return Sys::fail(d::ENOMEM_);
+    }
+    uint8_t b[kSize] = {};
+    auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
+    put(32, 0x4);                   // p_flag: P_LP64
+    b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
+    put(40, static_cast<uint32_t>(pid));
+    memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
+    const proc::Cred& cr = info.cred;
+    put(392, cr.ruid);  // e_pcred
+    put(396, cr.svuid);
+    put(400, cr.rgid);
+    put(404, cr.svgid);
+    put(420, cr.euid);  // e_ucred.cr_uid
+    const uint16_t group_count = 1;
+    memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
+    put(428, cr.egid);  // e_ucred.cr_groups[0]
+    put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
+    put(564, proc::kProcessGroup);              // e_pgid
+    if (!copy_out(oldp, b, kSize)) return Sys::fail(d::EFAULT_);
+  }
+  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+}  // namespace
+
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
@@ -248,6 +318,13 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
+      int oid = kResolve4Oid;
+      memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
+      uint64_t l = 4;
+      memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
+      return Sys::ok();
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -280,6 +357,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
     return Sys::ok();
   }
+  if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -293,6 +371,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+    if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
+      return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
@@ -309,6 +389,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

@@ -115,8 +115,9 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
 // The cache already contains unsigned addresses and ikernel disables guest
 // address-authentication keys on hosts that implement them. The shared cache's
 // authenticated branches, PAC/AUT, XPACD and most LDRAA are rewritten to plain forms when
-// it is prepared (tools/fwprep/cache.go: rewritePauth); what reaches here is XPACI, the
-// LDRAA whose offset no LDR takes, and code outside the cache (dyld, the programs).
+// it is prepared, and XPACI and the stubs' BRAA where fwprep ran on a host without PAuth
+// (tools/fwprep/cache.go: rewriteCode); what reaches here is the LDRAA whose offset no LDR
+// takes, corecrypto, and code outside the cache (dyld, the programs).
 bool address_pac(mcontext_t& m, uint32_t insn) {
   const uint32_t op = insn & 0xffffe000u;
   const uint32_t unary = insn & 0xffffffe0u;
@@ -211,11 +212,37 @@ void init() {
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "");
 }
 
+// The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
+// and Android leaves the physical counter off: a guest that times its frames reads CNTPCT_EL0 and
+// takes SIGILL. Both counters count the same ticks at the same rate, so the physical one answers
+// with the virtual one's reading, and CNTFRQ_EL0 with the host's rate.
+static uint64_t host_counter() {
+  uint64_t v;
+  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t host_frequency() {
+  uint64_t f;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f;
+}
+
 bool emulate(ucontext_t* uc) {
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
+  const uint32_t op = insn & 0xffffffe0u;
+  if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
+      op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
+      op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
+    const unsigned rt = insn & 31;
+    if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
+    m.pc += 4;
+    return true;
+  }
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
