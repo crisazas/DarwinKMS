@@ -707,8 +707,6 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
-  // Host writes on closed pipes/sockets must return EPIPE rather than killing ikernel with SIGPIPE.
-  signal(SIGPIPE, SIG_IGN);
   dump_signal_mask(SIG_BLOCK);
 }
 
