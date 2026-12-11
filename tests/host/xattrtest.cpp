@@ -2,9 +2,9 @@
 
 // Host test of set_owner and set_guest_flags (kernel/darwin.cpp) on special files: Linux
 // forbids user.* extended attributes (EPERM) on anything other than regular files and
-// directories (Unix domain sockets, FIFOs, symbolic links). launchd calls fchownat() on
-// newly bound Unix domain sockets before listen(); returning EPERM there prevents it from
-// listening and leaves the socket non-listening (EPOLLHUP).
+// directories (Unix domain sockets, FIFOs, symbolic links). Callers that forward helper
+// errors (such as setattrlist() with ATTR_CMN_OWNERID/GRPID/FLAGS and chflags()/fchflags())
+// otherwise fail with EPERM on special files.
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -12,6 +12,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -80,26 +81,38 @@ int main() {
     close(rfd);
   }
 
-  // Unix domain socket (matches launchd's bind -> fchownat -> listen sequence).
+  // Unix domain socket (fd checks always run; path checks skip only if host SELinux denies bind).
   int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
   check(sfd >= 0, "create Unix socket");
   if (sfd >= 0) {
+    check(darwin::set_owner(nullptr, sfd, 0, 1) == 0, "set_owner(fd) on Unix socket");
+    check(darwin::set_guest_flags(nullptr, sfd, 0x20) == 0, "set_guest_flags(fd) on Unix socket");
     struct sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sock);
-    check(bind(sfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof addr) == 0, "bind Unix socket");
-    check(darwin::set_owner(sock, -1, 0, 1, false) == 0, "set_owner(nofollow) on Unix socket");
-    check(darwin::set_owner(sock, -1, 0, 1, true) == 0, "set_owner(follow) on Unix socket");
-    check(darwin::set_owner(sock, -1, 0, 0, false) == 0, "reset set_owner on Unix socket");
-    check(darwin::set_owner(nullptr, sfd, 0, 1) == 0, "set_owner(fd) on Unix socket");
-    check(darwin::set_guest_flags(sock, -1, 0x20, false) == 0, "set_guest_flags on Unix socket");
-    check(darwin::set_guest_flags(nullptr, sfd, 0x20) == 0, "set_guest_flags(fd) on Unix socket");
+    if (bind(sfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof addr) == 0) {
+      printf("ok bind Unix socket\n");
+      check(darwin::set_owner(sock, -1, 0, 1, false) == 0, "set_owner(nofollow) on Unix socket");
+      check(darwin::set_owner(sock, -1, 0, 1, true) == 0, "set_owner(follow) on Unix socket");
+      check(darwin::set_owner(sock, -1, 0, 0, false) == 0, "reset set_owner on Unix socket");
+      check(darwin::set_guest_flags(sock, -1, 0x20, false) == 0, "set_guest_flags on Unix socket");
+    } else if (errno == EACCES) {
+      printf("skip bound Unix socket path checks (EACCES in %s)\n", dir);
+    } else {
+      check(false, "bind Unix socket");
+    }
     close(sfd);
   }
 
-  check(mkfifo(fifo, 0644) == 0, "create FIFO");
-  check(darwin::set_owner(fifo, -1, 0, 1, false) == 0, "set_owner on FIFO");
-  check(darwin::set_guest_flags(fifo, -1, 0x20, false) == 0, "set_guest_flags on FIFO");
+  if (mkfifo(fifo, 0644) == 0) {
+    printf("ok create FIFO\n");
+    check(darwin::set_owner(fifo, -1, 0, 1, false) == 0, "set_owner on FIFO");
+    check(darwin::set_guest_flags(fifo, -1, 0x20, false) == 0, "set_guest_flags on FIFO");
+  } else if (errno == EACCES) {
+    printf("skip FIFO checks (EACCES in %s)\n", dir);
+  } else {
+    check(false, "create FIFO");
+  }
 
   check(symlink("reg", lnk) == 0, "create symlink");
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");

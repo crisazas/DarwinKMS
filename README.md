@@ -74,5 +74,5 @@ See [docs/building.md](docs/building.md) and [macos/README.md](macos/README.md) 
 
 - Licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE); per-directory exceptions in [CONTRIBUTING.md](CONTRIBUTING.md)). Every commit requires DCO sign-off (`git commit -s`).
 - Based on **[tiann/iDroid](https://github.com/tiann/iDroid)** and upstream open-source projects credited in [CREDITS.md](CREDITS.md).
-- **Trademarks ([TRADEMARKS.md](TRADEMARKS.md)):** DarwinKMS is an independent fork and is not affiliated with or endorsed by iDroid, Apple Inc., or Google LLC. Before publishing any standalone DarwinKMS APK release, the app label, Android package name (`dev.idroid.panel`), launcher icon, and boot animation must be replaced with DarwinKMS's own identity per [TRADEMARKS.md](TRADEMARKS.md).
+- **Trademarks ([TRADEMARKS.md](TRADEMARKS.md)):** DarwinKMS is an independent fork and is not affiliated with or endorsed by iDroid, Apple Inc., or Google LLC. DarwinKMS uses its own app label, Android package name (`dev.darwinkms.panel`), launcher icon, and boot animation per [TRADEMARKS.md](TRADEMARKS.md).
 - Apple, iOS, iPhone, macOS, and Mac are trademarks of Apple Inc.; Android is a trademark of Google LLC.
