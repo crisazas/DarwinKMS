@@ -163,6 +163,9 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
+  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
+  // (sockets, FIFOs, symlinks, device nodes).
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   if (flags == 0) {
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
@@ -214,6 +217,16 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   } else {
     r = fd >= 0 ? fsetxattr(fd, kOwnerAttr, v, 8, 0)
                 : (follow ? setxattr(host_path, kOwnerAttr, v, 8, 0) : lsetxattr(host_path, kOwnerAttr, v, 8, 0));
+  }
+  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
+  // (sockets, FIFOs, symlinks, device nodes). Callers already check guest credentials;
+  // propagating EPERM from setxattr breaks callers that forward set_owner()
+  // errors (such as setattrlist() with ATTR_CMN_OWNERID/ATTR_CMN_GRPID).
+  if (r != 0 && errno == EPERM) {
+    struct ::stat st;
+    int sr = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+    if (sr == 0 && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+    errno = EPERM;
   }
   // A file system without extended attributes keeps no owner, as it keeps no flags.
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
