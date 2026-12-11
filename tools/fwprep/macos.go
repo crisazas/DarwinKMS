@@ -584,19 +584,6 @@ func prescaleWallpaper(src, dst string, tw, th int) error {
 const macDesktopInitRuby = `#!/usr/bin/ruby
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Daemon mode: wait for Finder in gui/501 via launchd IPC, then launch Aqua desktop backdrop immediately.
-if ARGV.include?("--daemon")
-  240.times do
-    out = ` + "`/bin/launchctl print gui/501/com.apple.Finder 2>/dev/null`" + `
-    if out.include?("state = running")
-      exec("/bin/launchctl", "asuser", "501", "/usr/bin/ruby",
-           "/Library/Application Support/iDroid/desktop-init.rb", "--aqua")
-    end
-    sleep 0.25
-  end
-  exit 0
-end
-
 require "fiddle"
 $stdout.sync = true
 $stderr.sync = true
@@ -619,8 +606,7 @@ h_fn = Fiddle::Function.new(cg["CGDisplayPixelsHigh"], [Fiddle::TYPE_INT], Fiddl
   sleep 0.5
 end
 
-# LoginWindow renders DefaultAerial.jpg natively; host Desktop backdrop in Aqua user session.
-exit 0 if Process.uid == 0 && !ARGV.include?("--aqua")
+# Host Desktop backdrop in the Aqua user session.
 if File.exist?("/tmp/idroid-backdrop.pid")
   old = File.read("/tmp/idroid-backdrop.pid").to_i
   exit 0 if old > 1 && old != Process.pid && (Process.kill(0, old) rescue false)
@@ -793,6 +779,10 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
+// pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
+// image's launchd cache and LaunchDaemons/LaunchAgents directories so boot stays responsive.
+// It never adds any iDroid jobs under /System (the desktop helper lives strictly on the
+// writable Data volume under /Library/LaunchAgents).
 func pruneMacLaunchd(root string) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	origPath := cachePath + ".orig"
@@ -859,18 +849,6 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "RunAtLoad")
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
-		}
-		lds["/System/Library/LaunchDaemons/dev.idroid.macos.display.plist"] = map[string]any{
-			"Label": "dev.idroid.macos.display",
-			"ProgramArguments": []any{
-				"/usr/bin/ruby",
-				"/Library/Application Support/iDroid/desktop-init.rb",
-				"--daemon",
-			},
-			"UserName":          "root",
-			"RunAtLoad":         true,
-			"StandardOutPath":   "/dev/null",
-			"StandardErrorPath": "/dev/null",
 		}
 	}
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -962,6 +940,8 @@ func prepareMacOSData(root string) error {
 		"Users/darwin/Library/Caches",
 		"Users/Shared",
 		"Library/Keychains",
+		"Library/LaunchAgents",
+		"Library/LaunchDaemons",
 		"Library/Preferences/FeatureFlags/Domain",
 		"Library/Application Support/iDroid",
 		"Volumes",
@@ -1172,17 +1152,17 @@ func prepareMacOSData(root string) error {
 	}
 	desktopAgent := map[string]any{
 		"Label":                  "dev.idroid.macos.desktop",
-		"LimitLoadToSessionType": []string{"LoginWindow", "Aqua"},
+		"LimitLoadToSessionType": []string{"Aqua"},
 		"ProcessType":            "Interactive",
 		"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
 		"RunAtLoad":              true,
 		"StandardOutPath":        "/dev/null",
 		"StandardErrorPath":      "/dev/null",
 	}
-	if err := writeXMLPlist(filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"), desktopAgent); err != nil {
+	if err := writeXMLPlist(filepath.Join(root, "Library/LaunchAgents/dev.idroid.macos.desktop.plist"), desktopAgent); err != nil {
 		return err
 	}
 
-	// 6. Prune launchd.plist and sync LaunchDaemons / LaunchAgents for GUI boot.
+	// 6. Prune unavailable hardware/cloud Apple daemons offline (no iDroid jobs in /System).
 	return pruneMacLaunchd(root)
 }

@@ -110,6 +110,7 @@ constexpr const char* kModeAttr = "user.idroid.mode";
 }
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -152,6 +153,7 @@ bool is_immutable_system_path(const char* host_path) {
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -170,6 +172,34 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
 
 bool g_macos_ssv = false;
 
+bool is_macos_sealed_guest_path(const char* guest_path) {
+  if (!g_macos_ssv || !guest_path) return false;
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
+  };
+  return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20)) ||
+         pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
+}
+
+bool is_macos_sealed_host_path(const char* host_path) {
+  if (!g_macos_ssv || !host_path) return false;
+  const char* root = path::root();
+  size_t rl = path::root_len();
+  if (!rl || strncmp(host_path, root, rl) != 0) return false;
+  const char* rel = host_path + rl;
+  return rel[0] == '/' && is_macos_sealed_guest_path(rel);
+}
+
+bool is_macos_sealed_fd(int fd) {
+  if (!g_macos_ssv || fd < 0) return false;
+  char proc[32], buf[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  return is_macos_sealed_host_path(buf);
+}
+
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
   char fd_buf[4096];
   const char* p = host_path;
@@ -182,16 +212,8 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
       p = fd_buf;
     }
   }
-  if (p && is_immutable_system_path(p)) {
-    // On macOS with SIP enabled, files on the sealed System volume (/System, /usr, /bin, /sbin)
-    // carry SF_RESTRICTED (0x00080000); launchd requires this flag when validating system plists.
-    if (g_macos_ssv && strncmp(p, "/dev", 4) != 0) {
-      const char* rel = p + path::root_len();
-      if (strncmp(rel, "/Applications", 13) != 0 && strncmp(rel, "/System/Volumes/Data", 20) != 0)
-        return 0x00080000u;  // SF_RESTRICTED
-    }
-    return 0;
-  }
+  if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
+  if (p && is_immutable_system_path(p)) return 0;
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
@@ -220,6 +242,7 @@ uint32_t default_owner(const char* host_path, int fd) {
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
+  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   int r;

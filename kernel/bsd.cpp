@@ -177,6 +177,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags);
+  if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+      d::is_macos_sealed_host_path(host_path)) {
+    return Sys::fail(d::EROFS_);
+  }
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
     logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
          g_exe_path, host_path);
@@ -1145,7 +1149,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
-      return host(access(hp, static_cast<int>(n == B_access ? a[1] : a[2]) & 7));
+      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+      if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+      return host(access(hp, amode));
     }
     case B_access_extended: {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -1170,7 +1176,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
-          res = access(hp, mode) == 0 ? 0 : d::err(errno);
+          if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
+          else res = access(hp, mode) == 0 ? 0 : d::err(errno);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
       }

@@ -88,5 +88,10 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow =
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
+// True when a guest path, host path, or open fd targets the read-only sealed macOS System
+// volume (/System outside /System/Volumes/Data, /usr, /bin, /sbin).
+bool is_macos_sealed_guest_path(const char* guest_path);
+bool is_macos_sealed_host_path(const char* host_path);
+bool is_macos_sealed_fd(int fd);
 
 }
