@@ -66,9 +66,13 @@ adb_cmd() {
 }
 
 if [ "${PUSH}" = "1" ]; then
-    adb_cmd shell "mkdir -p ${MACOS_DIR}"
+    adb_cmd shell "mkdir -p ${MACOS_DIR} ${STAGE}/bin"
     adb_cmd push "${REPO_ROOT}/build/android/ikernel" "${MACOS_DIR}/ikernel" >/dev/null
     adb_cmd shell "chmod 755 ${MACOS_DIR}/ikernel"
+    if [ -f "${REPO_ROOT}/build/oneos/bin/oneos-ios-hw" ]; then
+        adb_cmd push "${REPO_ROOT}/build/oneos/bin/oneos-ios-hw" "${STAGE}/bin/" >/dev/null
+        adb_cmd shell "chmod 755 ${STAGE}/bin/oneos-ios-hw"
+    fi
 fi
 
 echo "==> Switching S25 display to DarwinKMS macOS ARM64 (mode=${MODE}, ${RES}@${PPI}ppi, Turnip KGSL; hold Vol+ + Vol- 1.5s to return to One UI, even if USB is unplugged)..."
@@ -95,12 +99,15 @@ PPI="${PPI}"
 TOUCH_ROTATE="${TOUCH_ROTATE}"
 PANEL_PORT="${PANEL_PORT}"
 FROZEN_PIDS=""
+WIFI_HOLD_PIDS=""
 STOPPED_ZYGOTE=0
 RESTORED=0
 OLD_CPU_LIMIT=""
 OLD_GPU_PWR=""
 OLD_BL=""
 DRM_EXTRA_ARGS=""
+WLAN_IP=""
+WLAN_GW=""
 THERMAL_PID=""
 ZYGOTE_GUARD_PID=""
 CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
@@ -125,11 +132,17 @@ macos_ikernel_pids() {
 }
 
 macos_gpu_pids() {
-    ls -l /proc/[0-9]*/exe 2>/dev/null | grep "gpu-host" | sed -E 's|.*/proc/([0-9]+)/exe.*|\1|' || true
+    ps -A -o PID,ARGS | awk '/gpu-host/ && /@macos-gpu/ && !/awk/ {print \$1}' || true
 }
 
 kill_macos() {
-    # Gracefully SIGTERM gpu-host first so reims-vgpu flushes its persistent pipeline cache.
+    # Stop guests first, then gracefully SIGTERM @macos-gpu gpu-host so reims-vgpu flushes
+    # its persistent pipeline cache before fallback SIGKILL.
+    _ipids="\$(macos_ikernel_pids)"
+    [ -n "\$_ipids" ] && kill -9 \$_ipids 2>/dev/null || true
+    for _bin in oneos-ios-drm oneos-ios-audio oneos-ios-hw; do
+        kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true
+    done
     _gpids="\$(macos_gpu_pids)"
     if [ -n "\$_gpids" ]; then
         kill -TERM \$_gpids 2>/dev/null || true
@@ -138,8 +151,8 @@ kill_macos() {
             sleep 0.1; _w=\$((_w + 1))
         done
     fi
-    for _pass in 1 2 3; do
-        for _bin in oneos-ios-drm oneos-ios-audio; do
+    for _pass in 1 2; do
+        for _bin in oneos-ios-drm oneos-ios-audio oneos-ios-hw; do
             kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true
         done
         _gpids="\$(macos_gpu_pids)"
@@ -177,6 +190,9 @@ restore_oneui() {
     [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
     sleep 0.3
     setprop ctl.start surfaceflinger 2>/dev/null || true
+    if [ -n "\${WIFI_HOLD_PIDS}" ]; then
+        kill -CONT \${WIFI_HOLD_PIDS} 2>/dev/null || true
+    fi
     if [ "\${STOPPED_ZYGOTE}" = "1" ]; then
         sleep 0.3
         setprop ctl.start zygote 2>/dev/null || true
@@ -208,7 +224,24 @@ if [ "${PUSH}" = "1" ] || [ -z "\$(macos_gpu_pids)" ]; then
     grep -q "listening on" "\${MACOS_DIR}/gpu.log" || { echo "ERROR: gpu-host failed to start:"; tail -n 20 "\${MACOS_DIR}/gpu.log"; exit 1; }
 fi
 
+# Start Layer-2 host hardware daemon (@darwinkms-hw: backlight, battery, EV_FF vibrator)
+# BEFORE ikernel so IOKit discovers all host hardware cleanly on boot.
+if [ -x "\${STAGE}/bin/oneos-ios-hw" ] && ! pgrep -x oneos-ios-hw >/dev/null 2>&1; then
+    rm -f "\${MACOS_DIR}/hw.log"
+    (setsid "\${STAGE}/bin/oneos-ios-hw" > "\${MACOS_DIR}/hw.log" 2>&1 < /dev/null &)
+    i=0
+    until grep -q "Listening on @darwinkms-hw" "\${MACOS_DIR}/hw.log" 2>/dev/null || [ \$i -ge 20 ]; do
+        sleep 0.1; i=\$((i + 1))
+    done
+fi
+
 if [ -z "\$(macos_ikernel_pids)" ]; then
+    # Sync macOS timezone to Android's active timezone.
+    _tz="\$(getprop persist.sys.timezone 2>/dev/null || true)"
+    if [ -n "\$_tz" ] && [ -f "\${MACOS_DIR}/root/usr/share/zoneinfo.default/\$_tz" ]; then
+        mkdir -p "\${MACOS_DIR}/root/private/var/db/timezone" 2>/dev/null || true
+        ln -snf "/var/db/timezone/zoneinfo/\$_tz" "\${MACOS_DIR}/root/private/var/db/timezone/localtime" 2>/dev/null || true
+    fi
     cd "\${MACOS_DIR}"
     rm -f "\${MACOS_DIR}/boot.log"
     (setsid "\${MACOS_DIR}/ikernel" \
@@ -231,13 +264,29 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
     am kill-all 2>/dev/null || true
     FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
-        \$3 ~ /(ikernel|gpu-host|oneos-ios-drm|oneos-ios-audio|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
+        \$3 ~ /(ikernel|gpu-host|oneos-ios-drm|oneos-ios-audio|oneos-ios-hw|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
         \$2 ~ /^u0_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" { printf "%s ", \$1 }
     ')"
     [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
     echo "==> [full] True OneOS takeover: stopping One UI zygote (0% Android UI, native C /dev/watchdog feeder, Rescue Party untouched)..."
     DRM_EXTRA_ARGS="--watchdog"
+    # Snapshot active Wi-Fi IP/gateway and stage macOS resolv.conf before stopping zygote.
+    WLAN_IP="\$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print \$4; exit}' || true)"
+    WLAN_GW="\$(ip route show table wlan0 2>/dev/null | awk '/^default via/{print \$3; exit}' || true)"
+    mkdir -p "\${MACOS_DIR}/root/private/var/run" "\${MACOS_DIR}/root/private/etc" 2>/dev/null || true
+    chmod 755 "\${MACOS_DIR}/root/private/var/run" 2>/dev/null || true
+    {
+        [ -n "\${WLAN_GW}" ] && echo "nameserver \${WLAN_GW}"
+        echo "nameserver 1.1.1.1"
+        echo "nameserver 8.8.8.8"
+    } > "\${MACOS_DIR}/root/private/var/run/resolv.conf"
+    cp "\${MACOS_DIR}/root/private/var/run/resolv.conf" "\${MACOS_DIR}/root/private/etc/resolv.conf" 2>/dev/null || true
+    chmod 644 "\${MACOS_DIR}/root/private/var/run/resolv.conf" "\${MACOS_DIR}/root/private/etc/resolv.conf" 2>/dev/null || true
+    # Pause Wi-Fi control daemons across zygote stop so Binder teardown does not drop the
+    # active kernel wlan0 802.11 association. Always resumed cleanly in restore_oneui.
+    WIFI_HOLD_PIDS="\$(for _w in android.hardware.wifi-service vendor.samsung.hardware.wifi-service wificond wpa_supplicant; do pidof "\$_w" 2>/dev/null || true; done | tr '\n' ' ')"
+    [ -n "\${WIFI_HOLD_PIDS}" ] && kill -STOP \${WIFI_HOLD_PIDS} 2>/dev/null || true
     setprop ctl.stop bootchecker 2>/dev/null || true
     setprop ctl.stop zygote 2>/dev/null || true
     [ -n "\$(getprop init.svc.zygote_secondary)" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
@@ -245,15 +294,29 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     sleep 0.5
     kill -9 \$(pidof system_server 2>/dev/null || true) 2>/dev/null || true
     kill -9 \$(pidof zygote64 2>/dev/null || true) 2>/dev/null || true
+    if [ -n "\${WLAN_IP}" ]; then
+        ip link set wlan0 up 2>/dev/null || true
+        ip -4 addr show dev wlan0 2>/dev/null | grep -q "\${WLAN_IP%%/*}" || ip addr add "\${WLAN_IP}" dev wlan0 2>/dev/null || true
+        [ -n "\${WLAN_GW}" ] && ip route replace default via "\${WLAN_GW}" dev wlan0 table wlan0 2>/dev/null || true
+        [ -n "\${WLAN_GW}" ] && ip route replace default via "\${WLAN_GW}" dev wlan0 2>/dev/null || true
+    fi
     (
         echo -1000 > /proc/\$\$/oom_score_adj 2>/dev/null || true
         while true; do
             [ "\$(getprop init.svc.zygote 2>/dev/null)" = "running" ] && setprop ctl.stop zygote 2>/dev/null || true
+            if [ -f "\${MACOS_DIR}/root/private/etc/resolv.conf" ] && [ -d "\${MACOS_DIR}/root/private/var/run" ] && [ ! -f "\${MACOS_DIR}/root/private/var/run/resolv.conf" ]; then
+                cp "\${MACOS_DIR}/root/private/etc/resolv.conf" "\${MACOS_DIR}/root/private/var/run/resolv.conf" 2>/dev/null || true
+                chmod 644 "\${MACOS_DIR}/root/private/var/run/resolv.conf" 2>/dev/null || true
+            fi
             sleep 2
         done
     ) >/dev/null 2>&1 &
     ZYGOTE_GUARD_PID=\$!
-    # 0.5 s stepped Snapdragon 8 Elite thermal guard (Samsung battery/lrp case thermistor + 3-sample SoC min + 10 s dwell).
+    # 0.5 s stepped Snapdragon 8 Elite thermal guard (Samsung battery/lrp case thermistor + 5-sample SoC min + 6 s dwell).
+    #   normal  : 85% CPU clocks + GPU pwrlevel 0 (1200 MHz)
+    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (soc5 >= 88 C | lrp >= 44.5 C | bat >= 45.5 C)
+    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (soc5 >= 94 C | lrp >= 46.5 C | bat >= 47.0 C)
+    #   release : step 2 -> 1 at <= 86/45.0/45.5 C; step 1 -> 0 at <= 80/43.0/44.0 C (after >= 6 s dwell)
     [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
     (
@@ -262,12 +325,12 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
         P6="/sys/devices/system/cpu/cpufreq/policy6"
         MAX0="\$(cat "\$P0/cpuinfo_max_freq" 2>/dev/null || echo 0)"
         MAX6="\$(cat "\$P6/cpuinfo_max_freq" 2>/dev/null || echo 0)"
-        NOM0=\$((MAX0 * 80 / 100)); NOM6=\$((MAX6 * 80 / 100))
+        NOM0=\$((MAX0 * 85 / 100)); NOM6=\$((MAX6 * 85 / 100))
         MID0=\$((MAX0 * 70 / 100)); MID6=\$((MAX6 * 70 / 100))
         LOW0=\$((MAX0 * 55 / 100)); LOW6=\$((MAX6 * 55 / 100))
         LEVEL=-1
         DWELL=0
-        SOC0=0; SOC1=0; SOC2=0
+        SOC0=0; SOC1=0; SOC2=0; SOC3=0; SOC4=0
         while true; do
             maxt=0
             for z in /sys/class/thermal/thermal_zone*; do
@@ -280,10 +343,12 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
                         ;;
                 esac
             done
-            SOC0="\$SOC1"; SOC1="\$SOC2"; SOC2="\$maxt"
+            SOC0="\$SOC1"; SOC1="\$SOC2"; SOC2="\$SOC3"; SOC3="\$SOC4"; SOC4="\$maxt"
             soc_min="\$SOC0"
             [ "\$SOC1" -lt "\$soc_min" ] && soc_min="\$SOC1"
             [ "\$SOC2" -lt "\$soc_min" ] && soc_min="\$SOC2"
+            [ "\$SOC3" -lt "\$soc_min" ] && soc_min="\$SOC3"
+            [ "\$SOC4" -lt "\$soc_min" ] && soc_min="\$SOC4"
 
             batt="\$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
             case "\$batt" in ''|*[!0-9]*) batt=0 ;; esac
@@ -293,16 +358,16 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
 
             want="\$LEVEL"
             [ "\$LEVEL" -lt 0 ] && want=0
-            if [ "\$soc_min" -ge 88000 ] || [ "\$caset" -ge 465 ] || [ "\$batt" -ge 470 ]; then
+            if [ "\$soc_min" -ge 94000 ] || [ "\$caset" -ge 465 ] || [ "\$batt" -ge 470 ]; then
                 want=2
             elif [ "\$LEVEL" = 2 ]; then
-                if [ "\$DWELL" -ge 20 ] && [ "\$soc_min" -le 78000 ] && [ "\$caset" -le 445 ] && [ "\$batt" -le 445 ]; then
+                if [ "\$DWELL" -ge 12 ] && [ "\$soc_min" -le 86000 ] && [ "\$caset" -le 450 ] && [ "\$batt" -le 455 ]; then
                     want=1
                 fi
-            elif [ "\$soc_min" -ge 80000 ] || [ "\$caset" -ge 440 ] || [ "\$batt" -ge 450 ]; then
+            elif [ "\$soc_min" -ge 88000 ] || [ "\$caset" -ge 445 ] || [ "\$batt" -ge 455 ]; then
                 want=1
             elif [ "\$LEVEL" = 1 ]; then
-                if [ "\$DWELL" -ge 20 ] && [ "\$soc_min" -le 72000 ] && [ "\$caset" -le 420 ] && [ "\$batt" -le 425 ]; then
+                if [ "\$DWELL" -ge 12 ] && [ "\$soc_min" -le 80000 ] && [ "\$caset" -le 430 ] && [ "\$batt" -le 440 ]; then
                     want=0
                 fi
             fi
