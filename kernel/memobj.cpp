@@ -54,7 +54,7 @@ struct RemoteMap {
   int32_t entry_id;
   int32_t prot;
   std::atomic<uint64_t> addr;
-  std::atomic<uint64_t> len;
+  std::atomic<uint64_t> end;  // exclusive upper bound (addr + len); trim updates only one endpoint
   uint64_t offset;
   bool copy;
   bool immutable;
@@ -404,7 +404,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
       nrm.entry_id = eid;
       nrm.prot = prot;
       nrm.addr.store(addr, std::memory_order_relaxed);
-      nrm.len.store(len, std::memory_order_relaxed);
+      nrm.end.store(addr + len, std::memory_order_relaxed);
       nrm.offset = offset;
       nrm.copy = copy;
       nrm.immutable = imm;
@@ -856,6 +856,9 @@ void on_unmap(uint64_t addr, uint64_t len) {
       uint32_t st = rm.state.load(std::memory_order_acquire);
       if (st != 1 && st != 2) continue;
       if (rm.target_task.load(std::memory_order_relaxed) != self_task) continue;
+      uint64_t m0 = rm.addr.load(std::memory_order_relaxed);
+      uint64_t m1 = rm.end.load(std::memory_order_relaxed);
+      if (m1 <= u0 || m0 >= u1) continue;
       if (st == 2) {
         if (wait_remote_slot(rm) && waited_slot != i) {
           waited_slot = i;
@@ -863,9 +866,6 @@ void on_unmap(uint64_t addr, uint64_t len) {
         }
         continue;
       }
-      uint64_t m0 = rm.addr.load(std::memory_order_relaxed);
-      uint64_t m1 = m0 + rm.len.load(std::memory_order_relaxed);
-      if (m1 <= u0 || m0 >= u1) continue;
       uint32_t exp = 1;
       if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         if (exp == 2 && wait_remote_slot(rm) && waited_slot != i) {
@@ -875,7 +875,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
         continue;
       }
       m0 = rm.addr.load(std::memory_order_relaxed);
-      m1 = m0 + rm.len.load(std::memory_order_relaxed);
+      m1 = rm.end.load(std::memory_order_relaxed);
       if (rm.target_task.load(std::memory_order_relaxed) != self_task || m1 <= u0 || m0 >= u1) {
         rm.state.store(1, std::memory_order_release);
         continue;
@@ -890,21 +890,20 @@ void on_unmap(uint64_t addr, uint64_t len) {
         rm.state.store(0, std::memory_order_release);
         port_gone(static_cast<uint64_t>(eid));
       } else if (u0 <= m0) {
-        // Prefix unmap: trim leading pages and advance backing offset.
+        // Prefix unmap: trim leading pages and advance backing offset (end stays constant).
         rm.addr.store(u1, std::memory_order_relaxed);
-        rm.len.store(m1 - u1, std::memory_order_relaxed);
         rm.offset = offset + (u1 - m0);
         rm.state.store(1, std::memory_order_release);
       } else if (u1 >= m1) {
-        // Suffix unmap: shrink length, keeping leading offset unchanged.
-        rm.len.store(u0 - m0, std::memory_order_relaxed);
+        // Suffix unmap: shrink upper bound, keeping leading addr and offset unchanged.
+        rm.end.store(u0, std::memory_order_relaxed);
         rm.state.store(1, std::memory_order_release);
       } else {
         // Interior hole: split into [m0, u0) and [u1, m1) preserving both backing offsets.
         // If the pending table is full, realize [m0, m1) now so the caller's subsequent
         // PROT_NONE/MAP_FIXED overwrite leaves both surviving halves mapped at exact offsets.
         if (publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), copy, imm)) {
-          rm.len.store(u0 - m0, std::memory_order_relaxed);
+          rm.end.store(u0, std::memory_order_relaxed);
           rm.state.store(1, std::memory_order_release);
         } else {
           if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy || imm))
@@ -1441,7 +1440,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     rm.entry_id = static_cast<int32_t>(index);
     rm.prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
     rm.addr.store(addr, std::memory_order_relaxed);
-    rm.len.store(len, std::memory_order_relaxed);
+    rm.end.store(addr + len, std::memory_order_relaxed);
     rm.offset = offset;
     rm.copy = copy;
     rm.immutable = imm;
@@ -1508,15 +1507,15 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint32_t st = rm.state.load(std::memory_order_acquire);
       if (st != 1 && st != 2) continue;
       if (rm.target_task.load(std::memory_order_relaxed) != self_task) continue;
+      uint64_t m0 = rm.addr.load(std::memory_order_relaxed);
+      uint64_t m1 = rm.end.load(std::memory_order_relaxed);
+      if (fault_addr < m0 || fault_addr >= m1) continue;
       if (st == 2) {
-        // Another thread in this task is realizing or trimming this mapping.
+        // Another thread in this task is realizing or trimming this exact mapping.
         if (!wait_remote_slot(rm)) return false;
         waited = true;
         break;
       }
-      uint64_t m0 = rm.addr.load(std::memory_order_relaxed);
-      uint64_t m1 = m0 + rm.len.load(std::memory_order_relaxed);
-      if (fault_addr < m0 || fault_addr >= m1) continue;
       uint32_t exp = 1;
       if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         if (exp == 2) {
@@ -1529,7 +1528,7 @@ bool on_remote_fault(uint64_t fault_addr) {
       // Re-verify ownership and range after winning state == 2 (slot may have been trimmed
       // or reused between our initial load and the CAS).
       m0 = rm.addr.load(std::memory_order_relaxed);
-      m1 = m0 + rm.len.load(std::memory_order_relaxed);
+      m1 = rm.end.load(std::memory_order_relaxed);
       if (rm.target_task.load(std::memory_order_relaxed) != self_task || fault_addr < m0 || fault_addr >= m1) {
         rm.state.store(1, std::memory_order_release);
         continue;
