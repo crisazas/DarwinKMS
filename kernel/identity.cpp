@@ -64,5 +64,7 @@ const Identity& get() {
 }
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
+bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
+bool mac() { return strncmp(get().machine, "Mac", 3) == 0; }
 
 }  // namespace idroid::identity
