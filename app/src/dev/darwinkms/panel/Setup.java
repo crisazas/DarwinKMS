@@ -60,14 +60,29 @@ final class Setup {
      * up (scripts/demo.sh, which leaves `setup-by-script` beside the root): it did what the
      * guide does, and the scripts that open the app expect iOS.
      */
+    private static File macGuideSeenFile(Context c) {
+        return new File(Kernel.home(c), "mac-guide-seen");
+    }
+
+    /** True on the first launch of a newly installed macOS root until its login instructions are shown. */
+    static boolean needsMacGuide(Context c) {
+        return Device.current(c) == Device.MAC && Kernel.hasFirmware(c) && !macGuideSeenFile(c).exists();
+    }
+
     static boolean needed(Context c) {
         if (!Kernel.hasFirmware(c)) return true;
         if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
+        if (needsMacGuide(c)) return true;
         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
     }
 
     static void markDone(Context c) {
         prefs(c).edit().putBoolean(DONE, true).apply();
+        if (Device.current(c) == Device.MAC) {
+            try {
+                macGuideSeenFile(c).createNewFile();
+            } catch (IOException ignored) { }
+        }
     }
 
     /**

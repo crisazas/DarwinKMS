@@ -1359,13 +1359,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
-    case B_setsid:
-      setsid();  // best effort on the host; the guest always becomes a session leader
-      *out = Sys::ok(static_cast<uint64_t>(proc::self_pid()));
-      return true;
-    case B_getsid: *out = Sys::ok(static_cast<uint64_t>(a[0] ? a[0] : 1)); return true;
-    case B_setpgid: *out = Sys::ok(); return true;
-    case B_getpgid: case B_getpgrp: *out = Sys::ok(proc::kProcessGroup); return true;
+    case B_setsid: *out = proc::setsid(); return true;
+    case B_getsid: *out = proc::getsid(static_cast<int32_t>(a[0])); return true;
+    case B_setpgid: *out = proc::setpgid(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1])); return true;
+    case B_getpgid: *out = proc::getpgid(static_cast<int32_t>(a[0])); return true;
+    case B_getpgrp: *out = proc::getpgid(0); return true;
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
       // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
