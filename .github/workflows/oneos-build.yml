@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Verifies that the OneOS native binaries (oneos-turnip-exec, display-relay, oneos-ios-drm)
-# and ikernel compile cleanly from source with Android NDK 29 on a clean Linux runner.
+# Verifies that the OneOS native binaries (oneos-turnip-exec, oneos-ios-drm, oneos-ios-audio,
+# oneos-ios-hw) and ikernel compile cleanly from source with Android NDK 29 on a clean Linux runner.
+# On macos/* branches, also validates macos/scripts/*.sh and builds macos/tools/macprep.
 name: OneOS Build
 
 on:
   push:
-    branches: [main]
-    paths: ['oneos/**', 'gpu/host/display_out.hpp', 'kernel/**', '.github/workflows/oneos-build.yml']
+    branches: [main, 'macos/**']
+    paths: ['oneos/**', 'macos/**', 'gpu/host/display_out.hpp', 'kernel/**', '.github/workflows/oneos-build.yml']
   pull_request:
-    paths: ['oneos/**', 'gpu/host/display_out.hpp', 'kernel/**', '.github/workflows/oneos-build.yml']
+    paths: ['oneos/**', 'macos/**', 'gpu/host/display_out.hpp', 'kernel/**', '.github/workflows/oneos-build.yml']
   workflow_dispatch:
 
 permissions:
@@ -27,6 +28,13 @@ jobs:
           bash -n oneos/scripts/oneos-ios-switch.sh
           bash -n oneos/turnip/build-turnip-android.sh
           shellcheck -S error oneos/build.sh oneos/scripts/oneos-ios-switch.sh oneos/turnip/build-turnip-android.sh
+          if [ -d macos/scripts ]; then
+            for s in macos/scripts/*.sh; do
+              [ -f "$s" ] || continue
+              bash -n "$s"
+              shellcheck -S error "$s"
+            done
+          fi
 
       - name: Ensure Android NDK 29
         run: |
@@ -41,3 +49,20 @@ jobs:
         run: |
           bash oneos/build.sh --no-gpu-host --no-turnip
           file build/oneos/bin/oneos-turnip-exec build/oneos/bin/oneos-ios-drm build/oneos/bin/oneos-ios-audio build/oneos/bin/oneos-ios-hw build/android/ikernel
+
+      - name: Setup Go for macprep
+        if: hashFiles('macos/tools/macprep/go.mod') != ''
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: macos/tools/macprep/go.mod
+          cache-dependency-path: macos/tools/macprep/go.sum
+
+      - name: Vet and build macprep (macOS track)
+        if: hashFiles('macos/tools/macprep/go.mod') != ''
+        run: |
+          export GOPATH="$(go env GOPATH)"
+          export GOCACHE="$(go env GOCACHE)"
+          (cd macos/tools/macprep && go vet ./...)
+          bash macos/scripts/build-macprep.sh host
+          bash macos/scripts/build-macprep.sh android
+          file build/host/macprep build/android/macprep
