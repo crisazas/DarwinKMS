@@ -78,7 +78,7 @@ const Mount kMacMounts[] = {
 };
 
 const Mount* active_mounts(int* count) {
-  if (loader::is_macos()) {
+  if (d::g_macos_ssv) {
     *count = sizeof kMacMounts / sizeof kMacMounts[0];
     return kMacMounts;
   }
@@ -474,7 +474,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x100: case 0x200: case 0x400: case 0x800: o.put32(0); break;
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
         case 0x2000: {
-          const char* vn = (loader::is_macos() && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
+          const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
           break;
         }
@@ -488,7 +488,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // Omit VOL_CAP_FMT_PATH_FROM_ID (0x4000) on macOS where ATTR_CMN_PARENTID returns 2
           // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
-                                    0x2000 | (loader::is_macos() ? 0u : 0x4000u) | 0x10000 | 0x20000 |
+                                    0x2000 | (d::g_macos_ssv ? 0u : 0x4000u) | 0x10000 | 0x20000 |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
           uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
@@ -912,6 +912,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
       *out = host(link(hp, hp2));
       return true;
     }

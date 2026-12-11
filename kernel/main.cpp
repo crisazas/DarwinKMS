@@ -14,9 +14,10 @@
 #include <string>
 
 #include "battery.h"
+#include "darwin.h"
 #include "gpu.h"
-#include "host_hw.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -158,6 +159,9 @@ int main(int argc, char** argv) {
   log_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  // Determine System-volume seal policy once from the host-selected guest root and preserve
+  // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
+  darwin::g_macos_ssv = identity::mac();
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -184,8 +188,6 @@ int main(int argc, char** argv) {
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
-  else if (!battery_socket)
-    host_hw::start_battery_feeder();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;

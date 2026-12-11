@@ -858,6 +858,7 @@ func pruneMacLaunchd(root string) error {
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return err
 	}
+	_ = os.Chmod(cachePath, 0o444)
 
 	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
 	ldOrig := ldDir + ".orig"
@@ -883,7 +884,7 @@ func pruneMacLaunchd(root string) error {
 			if err != nil {
 				continue
 			}
-			if err := os.WriteFile(filepath.Join(ldDir, filepath.Base(key)), b, 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(ldDir, filepath.Base(key)), b, 0o444); err != nil {
 				return err
 			}
 		}
@@ -896,6 +897,40 @@ func pruneMacLaunchd(root string) error {
 		if _, err := os.Stat(src); err == nil {
 			_ = os.MkdirAll(laDis, 0o755)
 			_ = os.Rename(src, filepath.Join(laDis, label+".plist"))
+		}
+	}
+	return nil
+}
+
+// sealMacSystemFiles strips write bits from regular files on the sealed System volume
+// (/System outside /System/Volumes/Data, /usr, /bin, /sbin) so the host OS itself enforces
+// read-only backing files alongside ikernel's EROFS checks (directories keep 0755 so the
+// app can cleanly reinstall or uninstall).
+func sealMacSystemFiles(root string) error {
+	dataPrefix := filepath.Join(root, "System/Volumes/Data")
+	for _, top := range []string{"System", "usr", "bin", "sbin"} {
+		base := filepath.Join(root, top)
+		if _, err := os.Lstat(base); err != nil {
+			continue
+		}
+		err := filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if p == dataPrefix {
+				return filepath.SkipDir
+			}
+			if d.Type().IsRegular() {
+				if info, ierr := d.Info(); ierr == nil {
+					if m := info.Mode().Perm(); m&0o222 != 0 {
+						_ = os.Chmod(p, m&^0o222)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1163,6 +1198,10 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 
-	// 6. Prune unavailable hardware/cloud Apple daemons offline (no iDroid jobs in /System).
-	return pruneMacLaunchd(root)
+	// 6. Prune unavailable hardware/cloud Apple daemons offline (no iDroid jobs in /System),
+	// then strip write bits from sealed System backing files.
+	if err := pruneMacLaunchd(root); err != nil {
+		return err
+	}
+	return sealMacSystemFiles(root)
 }

@@ -841,10 +841,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->mh = mh;
   out->entry = entry;
   out->platform = platform;
-  if (filetype == 2 && platform) {
-    g_platform = platform;
-    darwin::g_macos_ssv = (platform == 1);
-  }
+  if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, guest_path);
   out->dev = dev;
