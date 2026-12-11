@@ -75,12 +75,6 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		"arm-io": {{"soc-generation", vData("H10\x00")}},
 		"chosen": {
 			{"display-scale", vData(u32(2))},
-			{"certificate-production-status", vData(u32(1))},
-			{"certificate-security-mode", vData(u32(1))},
-			{"effective-production-status-ap", vData(u32(0))},
-			{"effective-production-status-sep", vData(u32(1))},
-			{"effective-security-mode-ap", vData(u32(1))},
-			{"effective-security-mode-sep", vData(u32(1))},
 		},
 	}
 
@@ -752,7 +746,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.AppSSOAgent.login":             true,
 	"com.apple.timed":                         true,
 	"com.apple.colorsyncd":                    true,
-	"com.apple.mobileactivationd":             true,
 	"com.apple.AMPDeviceDiscoveryAgent":       true,
 	"com.apple.Siri.agent":                    true,
 	"com.apple.sirittsd":                      true,
@@ -1087,7 +1080,6 @@ func prepareMacOSData(root string) error {
 	}
 	sa := map[string]any{
 		"DidSeeAccessibility":         true,
-		"DidSeeActivationLock":        true,
 		"DidSeeAppearanceSetup":       true,
 		"DidSeeApplePaySetup":         true,
 		"DidSeeCloudSetup":            true,
