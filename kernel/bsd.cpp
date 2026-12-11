@@ -1380,11 +1380,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (req == 0x20007461u)  // TIOCSCTTY -> Linux TIOCSCTTY
         return host(ioctl(fd, 0x540Eu, 0));
-      if (req == 0x40047477u) {  // TIOCGPGRP -> Linux TIOCGPGRP
-        return host(ioctl(fd, 0x540Fu, gp<void>(a[2])));
+      if (req == 0x40047477u) {  // TIOCGPGRP -> Linux TIOCGPGRP (translate host -> guest pgid)
+        if (!a[2]) return Sys::fail(d::EFAULT_);
+        pid_t hpgrp = 0;
+        if (ioctl(fd, 0x540Fu, &hpgrp) != 0) return Sys::fail(d::err(errno));
+        int32_t gpgrp = proc::guest_pgid_of_host(static_cast<int32_t>(hpgrp));
+        memcpy(gp<void>(a[2]), &gpgrp, 4);
+        return Sys::ok();
       }
-      if (req == 0x80047476u) {  // TIOCSPGRP -> Linux TIOCSPGRP
-        return host(ioctl(fd, 0x5410u, gp<void>(a[2])));
+      if (req == 0x80047476u) {  // TIOCSPGRP -> Linux TIOCSPGRP (translate guest -> host pgid)
+        if (!a[2]) return Sys::fail(d::EFAULT_);
+        int32_t gpgrp = 0;
+        memcpy(&gpgrp, gp<void>(a[2]), 4);
+        if (gpgrp <= 0) return Sys::fail(d::EINVAL_);
+        pid_t hpgrp = proc::host_pgid_of_guest(gpgrp);
+        if (hpgrp <= 0) return Sys::fail(d::EPERM_);
+        return host(ioctl(fd, 0x5410u, &hpgrp));
       }
       switch (req) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
@@ -1635,10 +1646,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       static uint32_t never = 0;
       while (true) syscall(SYS_futex, &never, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
     }
-    case B_sigaction: case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
+    case B_sigaction: {
+      // Guest handler delivery is not implemented yet, but propagate SIG_DFL/SIG_IGN on
+      // signals whose disposition directly controls Linux kernel behavior (pipes and tty job control).
+      int dsig = static_cast<int>(a[0]);
+      int lsig = proc::darwin_signal_to_linux(dsig);
+      bool sync_host = (lsig == SIGPIPE || lsig == SIGTTOU || lsig == SIGTTIN || lsig == SIGTSTP);
+      if (a[2]) {
+        memset(gp<uint8_t>(a[2]), 0, 16);
+        if (sync_host) {
+          struct sigaction old_sa{};
+          if (sigaction(lsig, nullptr, &old_sa) == 0 && old_sa.sa_handler == SIG_IGN) {
+            uint64_t ign = 1;
+            memcpy(gp<uint8_t>(a[2]), &ign, 8);
+          }
+        }
+      }
+      if (sync_host && a[1]) {
+        uint64_t h = 0;
+        memcpy(&h, gp<uint8_t>(a[1]), 8);
+        if (h == 0 || h == 1) signal(lsig, h == 1 ? SIG_IGN : SIG_DFL);
+      }
+      return Sys::ok();
+    }
+    case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
     case B___sigwait:
       // Guest signal delivery is not there yet; record nothing, succeed.
-      if (n == B_sigaction && a[2]) memset(gp<uint8_t>(a[2]), 0, 16);
       if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2]) memset(gp<uint8_t>(a[2]), 0, 4);
       return Sys::ok();
     case B_kill: return proc::kill(c, a);
