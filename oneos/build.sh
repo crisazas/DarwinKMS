@@ -4,6 +4,7 @@
 #   - build/oneos/bin/oneos-turnip-exec   (private mount-namespace Turnip HAL injector)
 #   - build/oneos/bin/oneos-ios-drm       (zero-copy DRM/KMS + evdev multitouch bridge)
 #   - build/oneos/bin/oneos-ios-audio     (native Qualcomm PAL speaker audio bridge)
+#   - build/oneos/bin/oneos-ios-hw        (Layer-2 host hardware daemon: backlight, battery, EV_FF haptics)
 #   - build/android/ikernel               (iDroid XNU userspace kernel)
 #   - build/turnip-android/libvulkan_freedreno.so (with --turnip, or if missing)
 set -euo pipefail
@@ -59,6 +60,10 @@ echo "==> Building oneos-ios-audio..."
 "${CC}" -O2 -Wall -Wextra -Werror \
     "${SCRIPT_DIR}/src/oneos-ios-audio.c" -ldl -o "${OUT}/oneos-ios-audio"
 
+echo "==> Building oneos-ios-hw..."
+"${CC}" -O2 -Wall -Wextra -Werror \
+    "${SCRIPT_DIR}/src/oneos-ios-hw.c" -o "${OUT}/oneos-ios-hw"
+
 if [ "${BUILD_GPU_HOST}" = "1" ]; then
     RVG="${REPO_ROOT}/work/src/reims-vgpu"
     CXX="${NDK_BIN}/aarch64-linux-android33-clang++"
@@ -101,7 +106,7 @@ if [ "${SKIP_TURNIP}" = "0" ] && { [ "${BUILD_TURNIP}" = "1" ] || [ ! -f "${REPO
     ANDROID_NDK="${NDK}" bash "${SCRIPT_DIR}/turnip/build-turnip-android.sh"
 fi
 
-BUILT=("${OUT}/oneos-turnip-exec" "${OUT}/oneos-ios-drm" "${OUT}/oneos-ios-audio")
+BUILT=("${OUT}/oneos-turnip-exec" "${OUT}/oneos-ios-drm" "${OUT}/oneos-ios-audio" "${OUT}/oneos-ios-hw")
 [ "${BUILD_GPU_HOST}" = "1" ] && BUILT+=("${OUT}/gpu-host")
 [ "${BUILD_IKERNEL}" = "1" ] && BUILT+=("${REPO_ROOT}/build/android/ikernel")
 [ "${SKIP_TURNIP}" = "0" ] && BUILT+=("${REPO_ROOT}/build/turnip-android/libvulkan_freedreno.so")

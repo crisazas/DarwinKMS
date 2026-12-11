@@ -58,6 +58,9 @@ if [ "${PUSH}" = "1" ]; then
     if [ -f "${REPO_ROOT}/build/oneos/bin/oneos-ios-audio" ]; then
         adb push "${REPO_ROOT}/build/oneos/bin/oneos-ios-audio" "${STAGE}/bin/" >/dev/null
     fi
+    if [ -f "${REPO_ROOT}/build/oneos/bin/oneos-ios-hw" ]; then
+        adb push "${REPO_ROOT}/build/oneos/bin/oneos-ios-hw" "${STAGE}/bin/" >/dev/null
+    fi
     if [ -f "${REPO_ROOT}/build/oneos/bin/gpu-host" ]; then
         adb push "${REPO_ROOT}/build/oneos/bin/gpu-host" "${GPU_DIR}/bin/gpu-host" >/dev/null
         adb shell "chmod +x ${GPU_DIR}/bin/gpu-host"
@@ -68,7 +71,7 @@ if [ "${PUSH}" = "1" ]; then
     elif [ -f "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" ]; then
         adb push "${REPO_ROOT}/build/turnip-android/bld/src/freedreno/vulkan/libvulkan_freedreno.so" "${GPU_DIR}/turnip/libvulkan_freedreno.so" >/dev/null
     fi
-    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${STAGE}/bin/oneos-ios-audio ${IDROID_DIR}/ikernel 2>/dev/null || chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
+    adb shell "chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${STAGE}/bin/oneos-ios-audio ${STAGE}/bin/oneos-ios-hw ${IDROID_DIR}/ikernel 2>/dev/null || chmod +x ${STAGE}/bin/oneos-turnip-exec ${STAGE}/bin/oneos-ios-drm ${IDROID_DIR}/ikernel"
     adb shell "chcon u:object_r:same_process_hal_file:s0 ${GPU_DIR}/turnip/libvulkan_freedreno.so 2>/dev/null || true"
 fi
 
@@ -85,12 +88,15 @@ STAGE="${STAGE}"
 IDROID_DIR="${IDROID_DIR}"
 GPU_DIR="${GPU_DIR}"
 FROZEN_PIDS=""
+WIFI_HOLD_PIDS=""
 STOPPED_ZYGOTE=0
 RESTORED=0
 OLD_CPU_LIMIT=""
 OLD_GPU_PWR=""
 OLD_BL=""
 DRM_EXTRA_ARGS=""
+WLAN_IP=""
+WLAN_GW=""
 THERMAL_PID=""
 ZYGOTE_GUARD_PID=""
 CFL="/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
@@ -111,8 +117,22 @@ done
 [ -n "\${COMPOSER_SVC}" ] || COMPOSER_SVC="\$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]\$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer' || true)"
 
 kill_idroid() {
-    for _pass in 1 2 3; do
-        for _bin in oneos-ios-drm oneos-ios-audio gpu-host display-relay; do
+    # End guests first, then SIGTERM gpu-host so v0.4's rvg_quiesce_for_exit flushes
+    # the shader pipeline cache (.cache/reims-vgpu-rt/g3) cleanly before fallback SIGKILL.
+    ps -A -o PID,ARGS | awk '/ikernel --root/ && !/awk/ {print \$1}' | xargs -r kill -9 2>/dev/null || true
+    for _bin in oneos-ios-drm oneos-ios-audio oneos-ios-hw display-relay; do
+        kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true
+    done
+    _gpids="\$(pidof gpu-host 2>/dev/null || true)"
+    if [ -n "\$_gpids" ]; then
+        kill -TERM \$_gpids 2>/dev/null || true
+        _w=0
+        while [ "\$_w" -lt 25 ] && pidof gpu-host >/dev/null 2>&1; do
+            sleep 0.1; _w=\$((_w + 1))
+        done
+    fi
+    for _pass in 1 2; do
+        for _bin in oneos-ios-drm oneos-ios-audio oneos-ios-hw gpu-host display-relay; do
             kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true
         done
         ps -A -o PID,ARGS | awk '/ikernel --root/ && !/awk/ {print \$1}' | xargs -r kill -9 2>/dev/null || true
@@ -147,6 +167,9 @@ restore_oneui() {
     [ -n "\${COMPOSER_SVC}" ] && setprop ctl.start "\${COMPOSER_SVC}" 2>/dev/null || true
     sleep 0.3
     setprop ctl.start surfaceflinger 2>/dev/null || true
+    if [ -n "\${WIFI_HOLD_PIDS}" ]; then
+        kill -CONT \${WIFI_HOLD_PIDS} 2>/dev/null || true
+    fi
     if [ "\${STOPPED_ZYGOTE}" = "1" ]; then
         sleep 0.3
         setprop ctl.start zygote 2>/dev/null || true
@@ -186,7 +209,24 @@ if ! pgrep -x gpu-host >/dev/null 2>&1; then
     grep -q "listening on" host.log || { echo "ERROR: gpu-host failed to start:"; tail -n 20 host.log; exit 1; }
 fi
 
+# Start Layer-2 host hardware daemon (@darwinkms-hw: backlight, battery, EV_FF vibrator)
+# BEFORE ikernel so IOKit discovers all host hardware cleanly on boot.
+if [ -x "\${STAGE}/bin/oneos-ios-hw" ] && ! pgrep -x oneos-ios-hw >/dev/null 2>&1; then
+    rm -f "\${STAGE}/hw.log"
+    (setsid "\${STAGE}/bin/oneos-ios-hw" > "\${STAGE}/hw.log" 2>&1 < /dev/null &)
+    i=0
+    until grep -q "Listening on @darwinkms-hw" "\${STAGE}/hw.log" 2>/dev/null || [ \$i -ge 20 ]; do
+        sleep 0.1; i=\$((i + 1))
+    done
+fi
+
 if ! pgrep -x ikernel >/dev/null 2>&1; then
+    # Sync iOS timezone to Android's active timezone (matching v0.4 GuestFiles.timeZone).
+    _tz="\$(getprop persist.sys.timezone 2>/dev/null || true)"
+    if [ -n "\$_tz" ] && [ -f "\${IDROID_DIR}/root/usr/share/zoneinfo.default/\$_tz" ]; then
+        mkdir -p "\${IDROID_DIR}/root/private/var/db/timezone" 2>/dev/null || true
+        ln -snf "/var/db/timezone/zoneinfo/\$_tz" "\${IDROID_DIR}/root/private/var/db/timezone/localtime" 2>/dev/null || true
+    fi
     cd "\${IDROID_DIR}"
     rm -f boot.log
     (setsid ./ikernel --root root --gpu @idroid-gpu --gpu-not cameracaptured \
@@ -194,6 +234,7 @@ if ! pgrep -x ikernel >/dev/null 2>&1; then
         --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 \
         --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 \
         --guest-env CA_DISABLE_COMPUTE_BLUR=1 \
+        --guest-env CA_DISABLE_BACKDROP_COMPUTE=1 \
         --refresh "${HZ}" --log frames /sbin/launchd > boot.log 2>&1 < /dev/null &)
 fi
 
@@ -208,13 +249,29 @@ if [ "\${SWITCH_MODE}" = "freeze" ]; then
     am kill-all 2>/dev/null || true
     FROZEN_PIDS="\$(ps -A -o PID,USER,NAME | awk '
         NR==1 { next }
-        \$3 ~ /(ikernel|gpu-host|display-relay|oneos-ios-drm|oneos-ios-audio|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
+        \$3 ~ /(ikernel|gpu-host|display-relay|oneos-ios-drm|oneos-ios-audio|oneos-ios-hw|adbd|audioserver|mediaserver|mediacodec|surfaceflinger|system_server|com\.android\.systemui)/ { next }
         \$2 ~ /^u0_a[0-9]+$/ || \$3 == "com.sec.android.app.launcher" { printf "%s ", \$1 }
     ')"
     [ -n "\${FROZEN_PIDS}" ] && kill -STOP \${FROZEN_PIDS} 2>/dev/null || true
 elif [ "\${SWITCH_MODE}" = "full" ]; then
     echo "==> [full] True OneOS takeover: stopping One UI zygote (0% Android UI, native C /dev/watchdog feeder, Rescue Party untouched)..."
     DRM_EXTRA_ARGS="--watchdog"
+    # Snapshot active Wi-Fi IP/gateway and stage iOS resolv.conf before stopping zygote.
+    WLAN_IP="\$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print \$4; exit}' || true)"
+    WLAN_GW="\$(ip route show table wlan0 2>/dev/null | awk '/^default via/{print \$3; exit}' || true)"
+    mkdir -p "\${IDROID_DIR}/root/private/var/run" "\${IDROID_DIR}/root/private/etc" 2>/dev/null || true
+    chmod 755 "\${IDROID_DIR}/root/private/var/run" 2>/dev/null || true
+    {
+        [ -n "\${WLAN_GW}" ] && echo "nameserver \${WLAN_GW}"
+        echo "nameserver 1.1.1.1"
+        echo "nameserver 8.8.8.8"
+    } > "\${IDROID_DIR}/root/private/var/run/resolv.conf"
+    cp "\${IDROID_DIR}/root/private/var/run/resolv.conf" "\${IDROID_DIR}/root/private/etc/resolv.conf" 2>/dev/null || true
+    chmod 644 "\${IDROID_DIR}/root/private/var/run/resolv.conf" "\${IDROID_DIR}/root/private/etc/resolv.conf" 2>/dev/null || true
+    # Pause Wi-Fi control daemons across zygote stop so Binder teardown does not drop the
+    # active kernel wlan0 802.11 association. Always resumed cleanly in restore_oneui.
+    WIFI_HOLD_PIDS="\$(for _w in android.hardware.wifi-service vendor.samsung.hardware.wifi-service wificond wpa_supplicant; do pidof "\$_w" 2>/dev/null || true; done | tr '\n' ' ')"
+    [ -n "\${WIFI_HOLD_PIDS}" ] && kill -STOP \${WIFI_HOLD_PIDS} 2>/dev/null || true
     setprop ctl.stop bootchecker 2>/dev/null || true
     setprop ctl.stop zygote 2>/dev/null || true
     [ -n "\$(getprop init.svc.zygote_secondary)" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
@@ -222,12 +279,23 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     sleep 0.5
     kill -9 \$(pidof system_server 2>/dev/null || true) 2>/dev/null || true
     kill -9 \$(pidof zygote64 2>/dev/null || true) 2>/dev/null || true
+    # Ensure wlan0 retains its IP and default route in both table wlan0 and main.
+    if [ -n "\${WLAN_IP}" ]; then
+        ip link set wlan0 up 2>/dev/null || true
+        ip -4 addr show dev wlan0 2>/dev/null | grep -q "\${WLAN_IP%%/*}" || ip addr add "\${WLAN_IP}" dev wlan0 2>/dev/null || true
+        [ -n "\${WLAN_GW}" ] && ip route replace default via "\${WLAN_GW}" dev wlan0 table wlan0 2>/dev/null || true
+        [ -n "\${WLAN_GW}" ] && ip route replace default via "\${WLAN_GW}" dev wlan0 2>/dev/null || true
+    fi
     # Keep zygote stopped while DarwinKMS is active (hardware /dev/watchdog is fed
     # directly in C inside oneos-ios-drm with O_CLOEXEC, oom_score_adj=-1000, and magic-close 'V').
     (
         echo -1000 > /proc/\$\$/oom_score_adj 2>/dev/null || true
         while true; do
             [ "\$(getprop init.svc.zygote 2>/dev/null)" = "running" ] && setprop ctl.stop zygote 2>/dev/null || true
+            if [ -f "\${IDROID_DIR}/root/private/etc/resolv.conf" ] && [ -d "\${IDROID_DIR}/root/private/var/run" ] && [ ! -f "\${IDROID_DIR}/root/private/var/run/resolv.conf" ]; then
+                cp "\${IDROID_DIR}/root/private/etc/resolv.conf" "\${IDROID_DIR}/root/private/var/run/resolv.conf" 2>/dev/null || true
+                chmod 644 "\${IDROID_DIR}/root/private/var/run/resolv.conf" 2>/dev/null || true
+            fi
             sleep 2
         done
     ) >/dev/null 2>&1 &
@@ -236,12 +304,12 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
     # hardware thermal protection (tsens, thermal-engine, BCL) stays active. Release SSRM's
     # stale screen-off clamp and run a 0.5 s stepped Snapdragon 8 Elite thermal guard using
     # Samsung's case thermistor (battery/lrp, fallback sec-ap-thermistor), battery cell temp,
-    # 3-sample SoC minimum smoothing (ignores transient SM8750 junction spikes), and a 10 s
-    # dwell timer before releasing a thermal step (inspired by akshaynexus/OneiOS & YumikoHayamato, MIT):
-    #   normal  : 80% CPU clocks + GPU pwrlevel 0
-    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (soc3 >= 80 C | lrp >= 44.0 C | bat >= 45.0 C)
-    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (soc3 >= 88 C | lrp >= 46.5 C | bat >= 47.0 C)
-    #   release : step 2 -> 1 at <= 78/44.5/44.5 C; step 1 -> 0 at <= 72/42.0/42.5 C (after >= 10 s dwell)
+    # 5-sample (2.5 s) SoC minimum smoothing (ignores brief SM8750 Oryon boot/launch spikes),
+    # and a 6 s dwell timer before releasing a thermal step (inspired by akshaynexus/OneiOS & YumikoHayamato, MIT):
+    #   normal  : 85% CPU clocks + GPU pwrlevel 0 (1200 MHz)
+    #   step 1  : 70% CPU clocks + GPU pwrlevel 2 (soc5 >= 88 C | lrp >= 44.5 C | bat >= 45.5 C)
+    #   step 2  : 55% CPU clocks + GPU pwrlevel 4 (soc5 >= 94 C | lrp >= 46.5 C | bat >= 47.0 C)
+    #   release : step 2 -> 1 at <= 86/45.0/45.5 C; step 1 -> 0 at <= 80/43.0/44.0 C (after >= 6 s dwell)
     [ -w "\${CFL}" ] && echo -1 > "\${CFL}" 2>/dev/null || true
     [ -w "\${KGSL_PWR}" ] && echo 0 > "\${KGSL_PWR}" 2>/dev/null || true
     (
@@ -250,12 +318,12 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
         P6="/sys/devices/system/cpu/cpufreq/policy6"
         MAX0="\$(cat "\$P0/cpuinfo_max_freq" 2>/dev/null || echo 0)"
         MAX6="\$(cat "\$P6/cpuinfo_max_freq" 2>/dev/null || echo 0)"
-        NOM0=\$((MAX0 * 80 / 100)); NOM6=\$((MAX6 * 80 / 100))
+        NOM0=\$((MAX0 * 85 / 100)); NOM6=\$((MAX6 * 85 / 100))
         MID0=\$((MAX0 * 70 / 100)); MID6=\$((MAX6 * 70 / 100))
         LOW0=\$((MAX0 * 55 / 100)); LOW6=\$((MAX6 * 55 / 100))
         LEVEL=-1
         DWELL=0
-        SOC0=0; SOC1=0; SOC2=0
+        SOC0=0; SOC1=0; SOC2=0; SOC3=0; SOC4=0
         while true; do
             maxt=0
             for z in /sys/class/thermal/thermal_zone*; do
@@ -268,11 +336,13 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
                         ;;
                 esac
             done
-            # 3-sample minimum window for SoC junction temperature
-            SOC0="\$SOC1"; SOC1="\$SOC2"; SOC2="\$maxt"
+            # 5-sample (2.5 s) minimum window for SoC junction temperature
+            SOC0="\$SOC1"; SOC1="\$SOC2"; SOC2="\$SOC3"; SOC3="\$SOC4"; SOC4="\$maxt"
             soc_min="\$SOC0"
             [ "\$SOC1" -lt "\$soc_min" ] && soc_min="\$SOC1"
             [ "\$SOC2" -lt "\$soc_min" ] && soc_min="\$SOC2"
+            [ "\$SOC3" -lt "\$soc_min" ] && soc_min="\$SOC3"
+            [ "\$SOC4" -lt "\$soc_min" ] && soc_min="\$SOC4"
 
             batt="\$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
             case "\$batt" in ''|*[!0-9]*) batt=0 ;; esac
@@ -284,16 +354,16 @@ elif [ "\${SWITCH_MODE}" = "full" ]; then
             if [ "\$LEVEL" -lt 0 ]; then
                 want=0
             fi
-            if [ "\$soc_min" -ge 88000 ] || [ "\$caset" -ge 465 ] || [ "\$batt" -ge 470 ]; then
+            if [ "\$soc_min" -ge 94000 ] || [ "\$caset" -ge 465 ] || [ "\$batt" -ge 470 ]; then
                 want=2
             elif [ "\$LEVEL" = 2 ]; then
-                if [ "\$DWELL" -ge 20 ] && [ "\$soc_min" -le 78000 ] && [ "\$caset" -le 445 ] && [ "\$batt" -le 445 ]; then
+                if [ "\$DWELL" -ge 12 ] && [ "\$soc_min" -le 86000 ] && [ "\$caset" -le 450 ] && [ "\$batt" -le 455 ]; then
                     want=1
                 fi
-            elif [ "\$soc_min" -ge 80000 ] || [ "\$caset" -ge 440 ] || [ "\$batt" -ge 450 ]; then
+            elif [ "\$soc_min" -ge 88000 ] || [ "\$caset" -ge 445 ] || [ "\$batt" -ge 455 ]; then
                 want=1
             elif [ "\$LEVEL" = 1 ]; then
-                if [ "\$DWELL" -ge 20 ] && [ "\$soc_min" -le 72000 ] && [ "\$caset" -le 420 ] && [ "\$batt" -le 425 ]; then
+                if [ "\$DWELL" -ge 12 ] && [ "\$soc_min" -le 80000 ] && [ "\$caset" -le 430 ] && [ "\$batt" -le 440 ]; then
                     want=0
                 fi
             fi

@@ -39,10 +39,11 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/host_hw.cpp
   kernel/battery.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
 )
-target_include_directories(ikernel PRIVATE kernel)
+target_include_directories(ikernel PRIVATE kernel oneos/include)
 target_link_options(ikernel PRIVATE -static)

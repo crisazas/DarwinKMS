@@ -24,6 +24,7 @@
 
 #include "battery.h"
 #include "gpu.h"
+#include "host_hw.h"
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
@@ -555,6 +556,211 @@ void add_smc() {
   g_nodes.push_back(std::move(n));
 }
 
+// ---- DarwinKMS Layer-1 host hardware nodes (backed by standalone oneos-ios-hw over @darwinkms-hw) ---
+
+DkmsCapsReply g_hw_caps{};
+bool g_hw_caps_ok = false;
+
+Value hw_str(const char* s) {
+  Value v;
+  v.t = Value::kString;
+  v.s = s;
+  return v;
+}
+
+Value hw_num(uint64_t n, uint32_t bits = 64) {
+  Value v;
+  v.t = Value::kNumber;
+  v.num = n;
+  v.bits = bits;
+  return v;
+}
+
+Value hw_bool(bool b) {
+  Value v;
+  v.t = Value::kBool;
+  v.b = b;
+  return v;
+}
+
+Value hw_data(const void* ptr, size_t len) {
+  Value v;
+  v.t = Value::kData;
+  v.s.assign(reinterpret_cast<const char*>(ptr), len);
+  return v;
+}
+
+void hw_set_prop(Value& dict, const char* key, Value val) {
+  if (dict.t != Value::kDict) dict.t = Value::kDict;
+  for (auto& kv : dict.dict) {
+    if (kv.first == key) {
+      kv.second = std::move(val);
+      return;
+    }
+  }
+  dict.dict.emplace_back(key, std::move(val));
+}
+
+constexpr uint32_t kBlMaxNits = 500u;
+constexpr uint32_t kBlMinNits16 = 2500u;  // ~0.038 nits (38 millinits) in Q16.16
+
+void update_backlight_props(Node& n, uint32_t slider_val, uint32_t nits16) {
+  if (slider_val > 255u) slider_val = 255u;
+  uint32_t max_nits16 = kBlMaxNits << 16;
+  if (nits16 < kBlMinNits16) nits16 = kBlMinNits16;
+  if (nits16 > max_nits16) nits16 = max_nits16;
+
+  Value br;
+  br.t = Value::kDict;
+  br.dict = {
+      {"min", hw_num(0, 32)},
+      {"max", hw_num(255, 32)},
+      {"value", hw_num(slider_val, 32)},
+  };
+
+  Value milli;
+  milli.t = Value::kDict;
+  milli.dict = {
+      {"min", hw_num((static_cast<uint64_t>(kBlMinNits16) * 1000u) >> 16, 32)},
+      {"max", hw_num(static_cast<uint64_t>(kBlMaxNits) * 1000u, 32)},
+      {"value", hw_num((static_cast<uint64_t>(nits16) * 1000u) >> 16, 32)},
+  };
+
+  Value params;
+  params.t = Value::kDict;
+  params.dict = {
+      {"brightness", std::move(br)},
+      {"BrightnessMilliNits", std::move(milli)},
+  };
+
+  hw_set_prop(n.props, "IODisplayParameters", std::move(params));
+  hw_set_prop(n.props, "brightness-nits", hw_num(nits16, 32));
+}
+
+// Publishes AppleARMBacklight with iOS 27 CoreBrightness calibration properties
+// (schema documented by akshaynexus/OneiOS drivers/brightness, backed by oneos-ios-hw).
+void add_backlight() {
+  if (!g_hw_caps_ok || !(g_hw_caps.caps & DKHW_CAP_BACKLIGHT)) return;
+  double lin = static_cast<double>(g_hw_caps.bl_linear_x10000) / 10000.0;
+  if (lin < 0.001) lin = 0.001;
+  if (lin > 1.0) lin = 1.0;
+
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+
+  constexpr uint32_t kPts = 17u;
+  uint32_t table[kPts];
+  for (uint32_t i = 0; i < kPts; ++i) {
+    uint64_t v = (static_cast<uint64_t>(kBlMaxNits) << 16) * i * i / ((kPts - 1u) * (kPts - 1u));
+    table[i] = v < kBlMinNits16 ? kBlMinNits16 : static_cast<uint32_t>(v);
+  }
+
+  Value cal;
+  cal.t = Value::kDict;
+  cal.dict = {
+      {"lMaxProduct", hw_num(table[kPts - 1u], 32)},
+      {"lMidProduct", hw_num(table[(kPts - 1u) / 2u], 32)},
+      {"lMinProduct", hw_num(table[0], 32)},
+      {"lMaxPanel", hw_num(table[kPts - 1u], 32)},
+      {"lMidPanel", hw_num(table[(kPts - 1u) / 2u], 32)},
+      {"lMinPanel", hw_num(table[0], 32)},
+      {"current-for-max-backlight", hw_num(0, 32)},
+      {"current-for-mid-backlight", hw_num(0, 32)},
+      {"hardware-max-current-limit", hw_num(0, 32)},
+  };
+
+  uint32_t cur_nits16 = static_cast<uint32_t>(lin * static_cast<double>(kBlMaxNits << 16) + 0.5);
+  uint32_t cur_val = static_cast<uint32_t>(std::sqrt(lin) * 255.0 + 0.5);
+  if (cur_val > 255u) cur_val = 255u;
+
+  Node n;
+  n.name = "backlight";
+  n.cls = "AppleARMBacklight";
+  n.chain = {"AppleARMBacklight", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;  // IOService plane only (never IODeviceTree)
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", hw_str("AppleARMBacklight")},
+      {"IOProviderClass", hw_str("AppleARMPE")},
+      {"IOMatchCategory", hw_str("AppleARMBacklight")},
+      {"backlight-control", hw_bool(true)},
+      {"max-nits", hw_num(kBlMaxNits, 32)},
+      {"min-nits", hw_num((kBlMinNits16 + 0xffffu) >> 16, 32)},
+      {"backlight-marketing-table", hw_data(table, sizeof(table))},
+      {"backlight-calibration-parameters", std::move(cal)},
+      {"LmaxProduct", hw_data(&table[kPts - 1u], sizeof(table[0]))},
+      {"LmidProduct", hw_num(table[(kPts - 1u) / 2u], 32)},
+      {"LminProduct", hw_num(((kBlMinNits16 + 0xffffu) >> 16) << 16, 32)},
+  };
+  update_backlight_props(n, cur_val, cur_nits16);
+  n.parent = platform;
+  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+  logf("iokit: published AppleARMBacklight (init slider=%u/255, nits=%.1f)",
+       cur_val, static_cast<double>(cur_nits16) / 65536.0);
+}
+
+// Removes backboardd's artificial 150 ms power-button hold delay (YumikoHayamato/OneiOS).
+void configure_button_delays() {
+  for (auto& n : g_nodes) {
+    bool is_hid = false;
+    for (const auto& c : n.chain) {
+      if (c == "IOHIDEventService") { is_hid = true; break; }
+    }
+    if (!is_hid && n.cls != "IOHIDEventService") continue;
+    const Value* up = n.props.get("PrimaryUsagePage");
+    if (up && up->t == Value::kNumber && up->num == 0x0C) {
+      hw_set_prop(n.props, "LockKeyDelay", hw_num(0, 32));
+    }
+  }
+}
+
+// Publishes the legacy iOS "vibrator" IOService backed by oneos-ios-hw (EV_FF)
+// and disables closed-loop in /product/haptics so FigVibrator routes here.
+void add_vibrator() {
+  if (!g_hw_caps_ok || !(g_hw_caps.caps & DKHW_CAP_VIBRATOR)) return;
+
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+    if (g_nodes[i].name == "haptics" && (g_nodes[i].planes & 2)) {
+      uint32_t zero = 0;
+      if (g_nodes[i].props.get("closed-loop")) {
+        hw_set_prop(g_nodes[i].props, "closed-loop", hw_data(&zero, sizeof(zero)));
+      }
+      if (g_nodes[i].props.get("supports-3rd-party-haptics")) {
+        hw_set_prop(g_nodes[i].props, "supports-3rd-party-haptics", hw_data(&zero, sizeof(zero)));
+      }
+    }
+  }
+  if (platform < 0) return;
+
+  Node n;
+  n.name = "vibrator";
+  n.cls = "DarwinKMSVibrator";
+  n.chain = {"DarwinKMSVibrator", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", hw_str("DarwinKMSVibrator")},
+      {"IOProviderClass", hw_str("AppleARMPE")},
+      {"IOMatchCategory", hw_str("vibrator")},
+  };
+  n.parent = platform;
+  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+  logf("iokit: published vibrator IOService (backed by Linux EV_FF)");
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -582,7 +788,12 @@ void load() {
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
   add_smc();
-  ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
+  g_hw_caps_ok = host_hw::query_caps(&g_hw_caps);
+  add_backlight();
+  add_vibrator();
+  configure_button_delays();
+  ILOG(kLoad, "IOKit registry: %zu nodes (host_hw caps=%#x)", g_nodes.size(),
+       g_hw_caps_ok ? g_hw_caps.caps : 0u);
 }
 
 // One of the battery's properties a reading changes: registry.go makes every one.
@@ -1182,6 +1393,7 @@ void reset_after_fork() {
   new (&g_swaps_changed) std::condition_variable();
   g_swaps.clear();
   g_swaps_pid = 0;
+  host_hw::reset_after_fork();
 }
 
 namespace {
@@ -1651,6 +1863,138 @@ const MotionSensor* motion_sensor_of(int node) {
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
+void host_hw_properties(int target, const Request& rq) {
+  if (!(rq.bits & 0x80000000u) || rq.size < 28) return;
+  const uint8_t* p = rq.body;
+  uint32_t dcount = 0;
+  memcpy(&dcount, p, 4);
+  p += 4;
+  const uint8_t* endp = rq.body + (rq.size > 24 ? rq.size - 24 : 0);
+  for (uint32_t i = 0; i < dcount && i < 16 && p + 12 <= endp; ++i) {
+    uint8_t dtype = p[11];
+    if (dtype == 0) {
+      p += 12;
+      continue;
+    }
+    if (p + 16 > endp) break;
+    if (dtype == 1 /* MACH_MSG_OOL_DESCRIPTOR */) {
+      uint64_t addr = 0;
+      uint32_t len = 0;
+      memcpy(&addr, p, 8);
+      memcpy(&len, p + 12, 4);
+      if (addr && len && len <= (1u << 20) && vm::range_in_guest(addr, len)) {
+        std::string raw(reinterpret_cast<const char*>(addr), len);
+        Value d;
+        if (parse_matching(raw, &d)) {
+          if (g_nodes[target].name == "vibrator") {
+            if (d.t == Value::kNumber || d.t == Value::kBool) {
+              host_hw::stop_vibrator(false);
+              logf("iokit: vibrator stop");
+            } else if (d.t == Value::kDict) {
+              const Value* hm = d.get("hertz_millisecs");
+              const Value* rep_v = d.get("repeat");
+              bool rep = (rep_v && ((rep_v->t == Value::kBool && rep_v->b) ||
+                                    (rep_v->t == Value::kNumber && rep_v->num != 0)));
+              DkmsVibStep pattern[DKHW_MAX_VIB_STEPS] = {};
+              uint32_t count = 0;
+              if (hm && hm->t == Value::kArray) {
+                for (size_t j = 0; j + 1 < hm->arr.size() && count < DKHW_MAX_VIB_STEPS; j += 2) {
+                  const Value& st = hm->arr[j];
+                  const Value& dur = hm->arr[j + 1];
+                  if (dur.t != Value::kNumber) continue;
+                  uint32_t ms = static_cast<uint32_t>(dur.num > 10000 ? 10000 : dur.num);
+                  bool on = false;
+                  uint32_t inten = 0;
+                  if (st.t == Value::kDict) {
+                    const Value* iv = st.get("intensity");
+                    if (iv && iv->t == Value::kNumber) {
+                      int32_t q16 = static_cast<int32_t>(iv->num & 0xffffffffu);
+                      if (q16 > 0) {
+                        on = true;
+                        uint64_t scaled = (static_cast<uint64_t>(q16) * 1000u) >> 16;
+                        inten = static_cast<uint32_t>(scaled > 1000u ? 1000u : (scaled ? scaled : 1u));
+                      }
+                    }
+                  } else if (st.t == Value::kBool && st.b) {
+                    on = true;
+                    inten = 1000u;
+                  } else if (st.t == Value::kNumber && st.num != 0) {
+                    on = true;
+                    inten = 1000u;
+                  }
+                  pattern[count].ms = static_cast<uint16_t>(ms);
+                  pattern[count].intensity = static_cast<uint16_t>(inten);
+                  pattern[count].on = on ? 1u : 0u;
+                  ++count;
+                }
+              }
+              if (count == 0) {
+                host_hw::stop_vibrator(false);
+              } else {
+                logf("iokit: vibrator play (%u steps, repeat=%d)", count, rep ? 1 : 0);
+                host_hw::play_vibrator(pattern, count, rep);
+              }
+            }
+          } else if (d.t == Value::kDict) {
+            static uint32_t bl_log_count = 0;
+            auto apply_val = [&](const std::string& k, const Value& v) -> bool {
+              if (v.t != Value::kNumber) return false;
+              double norm = -1.0;
+              bool linear = false;
+              if (k == "brightness-nits") {
+                int32_t raw_s = static_cast<int32_t>(v.num & 0xffffffffu);
+                double nits = (raw_s <= 0) ? 0.0 : static_cast<double>(raw_s) / 65536.0;
+                norm = nits / static_cast<double>(kBlMaxNits);
+                linear = true;
+              } else if (k == "DisplayBrightnessSliderPosition") {
+                int32_t raw_s = static_cast<int32_t>(v.num & 0xffffffffu);
+                norm = (raw_s <= 0) ? 0.0 : static_cast<double>(raw_s) / 65536.0;
+                linear = false;
+              } else if (k == "brightness") {
+                uint64_t raw_u = v.num;
+                if (raw_u <= 255) norm = static_cast<double>(raw_u) / 255.0;
+                else if (raw_u <= 65535) norm = static_cast<double>(raw_u) / 65535.0;
+                linear = false;
+              } else {
+                return false;
+              }
+              if (norm < 0.0) norm = 0.0;
+              if (norm > 1.0) norm = 1.0;
+              host_hw::set_backlight(norm, linear);
+              if (g_nodes[target].cls == "AppleARMBacklight") {
+                double lin_frac = linear ? norm : (norm * norm);
+                uint32_t slider = static_cast<uint32_t>((linear ? std::sqrt(lin_frac) : norm) * 255.0 + 0.5);
+                uint32_t nits16 = static_cast<uint32_t>(lin_frac * static_cast<double>(kBlMaxNits << 16) + 0.5);
+                update_backlight_props(g_nodes[target], slider, nits16);
+              }
+              if (bl_log_count < 16 || (bl_log_count % 60) == 0) {
+                logf("iokit: backlight set via %s.%s -> %s=%.3f",
+                     g_nodes[target].name.c_str(), k.c_str(), linear ? "linear" : "slider", norm);
+              }
+              ++bl_log_count;
+              return true;
+            };
+            for (const auto& kv : d.dict) {
+              if (kv.first == "DisplayBrightness") {
+                hw_set_prop(g_nodes[target].props, kv.first.c_str(), kv.second);
+                continue;
+              }
+              hw_set_prop(g_nodes[target].props, kv.first.c_str(), kv.second);
+              if (kv.second.t == Value::kDict) {
+                for (const auto& sub : kv.second.dict) apply_val(sub.first, sub.second);
+              } else {
+                apply_val(kv.first, kv.second);
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+    p += 16;
+  }
+}
+
 void motion_properties(int node, const Request& rq) {
   uint32_t count = 0;
   if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
@@ -2121,6 +2465,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                       : (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) ? g_conns[rq.kobj_data].node
                                                                                     : -1;
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
+        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || g_nodes[n].name == "vibrator"))
+          host_hw_properties(n, rq);
         out.u32(0);  // result
       }
       return true;
@@ -2321,6 +2667,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           g_panel_on = scalars[0] != 0;
+          host_hw::set_panel_power(g_panel_on);
           hostlink::power(g_panel_on);
           if (!g_panel_on) swaps_blank();
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
