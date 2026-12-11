@@ -405,6 +405,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 
   short flags = 0;
   uint64_t fa = 0, pa = 0;
+  uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
   uint32_t persona[4] = {};
@@ -459,13 +460,38 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
            persona[2], persona[3]);
     }
     if (attr) {
+      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, reinterpret_cast<void*>(attr), 2);
-      memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 4, 4);
+      memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
       memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
+      memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
     }
   }
   (void)sigmask;
   bool setexec = flags & 0x40;
+  const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
+  if (want_setpgroup) {
+    if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
+    if (spawn_pgroup > 0) {
+      shm::Hold h(g->lock);
+      int32_t self_sid = self().sid ? self().sid : kProcessGroup;
+      bool found = false;
+      for (const auto& p : g->procs) {
+        if (p.used && !p.exited && p.pgid == spawn_pgroup &&
+            (p.sid ? p.sid : kProcessGroup) == self_sid && p.host_pgid > 0) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        Proc* leader = by_pid(spawn_pgroup);
+        if (leader && !leader->exited &&
+            (leader->sid ? leader->sid : kProcessGroup) == self_sid && leader->host_pid > 0)
+          found = true;
+      }
+      if (!found) return trap::Sys::fail(d::EPERM_);
+    }
+  }
   char** argv = copy_strings(a[3]);
   const char* added[17];
   const int nadded = guest_env(gpath, added);
@@ -568,6 +594,29 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = host;
     }
+    if (want_setpgroup) {
+      trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
+      if (pr.err) {
+        int32_t want_pgid = spawn_pgroup ? spawn_pgroup : pid;
+        if (proc::pgid_of(pid) != want_pgid) {
+          ::kill(host, SIGKILL);
+          int st = 0;
+          while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
+          {
+            shm::Hold h(g->lock);
+            g->procs[pslot].exited = true;
+            g->procs[pslot].used = false;
+            g->procs[pslot].task_gone = true;
+          }
+          ipc::task_destroy(slot);
+          for (char** s = argv; *s; ++s) free(*s);
+          for (char** s = envp; *s; ++s) free(*s);
+          free(argv);
+          free(envp);
+          return pr;
+        }
+      }
+    }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     for (char** s = argv; *s; ++s) free(*s);
     for (char** s = envp; *s; ++s) free(*s);
@@ -633,7 +682,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) close(fd);
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
-  else if (flags & 0x02) (void)proc::setpgid(0, spawn_pgroup);  // POSIX_SPAWN_SETPGROUP
+  else if (want_setpgroup) (void)proc::setpgid(0, spawn_pgroup);  // POSIX_SPAWN_SETPGROUP
+  if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset forwarded signals to SIG_DFL
+    for (int dsig : {13 /*SIGPIPE*/, 18 /*SIGTSTP*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/}) {
+      if (sigdefault & (1u << (dsig - 1))) signal(darwin_signal_to_linux(dsig), SIG_DFL);
+    }
+  }
   if (setexec) note_exec();
   exec_image(gpath, argv, envp);
 }
