@@ -126,6 +126,10 @@ int main(int argc, char** argv) {
       }
     }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+    else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
+      const int deg = atoi(argv[++i]);
+      if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
+    }
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its

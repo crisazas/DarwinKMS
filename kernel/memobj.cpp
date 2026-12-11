@@ -39,14 +39,32 @@ struct Entry {
 };
 
 constexpr int kEntries = 4096;
+constexpr int kRemoteMaps = 512;
+constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
+constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
 constexpr uint64_t kHostPage = 4096;
+
+struct RemoteMap {
+  std::atomic<uint32_t> ready;  // 1 once fields are published (lock-free read in SIGSEGV)
+  int32_t target_task;
+  int32_t entry_id;
+  int32_t prot;
+  uint64_t addr;
+  uint64_t len;
+  uint64_t offset;
+  bool copy;
+  bool immutable;
+};
 
 struct Table {
   shm::Lock lock;
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
+  uint64_t remote_cursor;
+  int32_t remote_count;
   Entry entries[kEntries];
+  RemoteMap remote[kRemoteMaps];
 };
 
 Table* g;
@@ -1106,6 +1124,120 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   ILOG(kVm, "remap %#llx+%#llx -> %#llx (%s)", (unsigned long long)src, (unsigned long long)size,
        (unsigned long long)*addr_io, shared ? "the same pages" : done ? mi.path : "copy");
   return 0;
+}
+
+int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask,
+                     uint32_t flags, uint64_t offset, bool copy, int cur_prot) {
+  ensure_table();
+  Entry e{};
+  bool imm = false;
+  if (index == 0 || index >= kEntries || !retain(static_cast<int>(index), &imm)) return 4;
+  {
+    shm::Hold h(g->lock);
+    e = g->entries[index];
+  }
+  if (!size) size = e.size > offset ? e.size - offset : 0;
+  uint64_t len = vm::round_up(size);
+  if (!len) {
+    port_gone(index);
+    return 4;
+  }
+  if (offset + len > e.size) {
+    int fd = fd_for(static_cast<int>(index), false);
+    if (fd >= 0) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
+        (void)ftruncate(fd, static_cast<off_t>(offset + len));
+      close(fd);
+    }
+  }
+  uint64_t align = vm::kPage;
+  if (mask && (mask & (mask + 1)) == 0 && mask + 1 > align) align = mask + 1;
+  uint64_t addr = 0;
+  int slot = -1;
+  {
+    shm::Hold h(g->lock);
+    if (g->remote_cursor < kRemoteLo || g->remote_cursor >= kRemoteHi) g->remote_cursor = kRemoteLo;
+    uint64_t cur = (g->remote_cursor + align - 1) & ~(align - 1);
+    if (cur + len > kRemoteHi) cur = kRemoteLo;
+    addr = cur;
+    g->remote_cursor = cur + len;
+    slot = g->remote_count % kRemoteMaps;
+    g->remote_count++;
+    RemoteMap& rm = g->remote[slot];
+    rm.ready.store(0, std::memory_order_release);
+    rm.target_task = target_task;
+    rm.entry_id = static_cast<int32_t>(index);
+    rm.prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+    rm.addr = addr;
+    rm.len = len;
+    rm.offset = offset;
+    rm.copy = copy;
+    rm.immutable = imm;
+    rm.ready.store(1, std::memory_order_release);
+  }
+  (void)flags;
+  *addr_io = addr;
+  ILOG(kVm, "remote map entry %llu into task %d -> %#llx+%#llx prot %d copy %d",
+       (unsigned long long)index, target_task, (unsigned long long)addr, (unsigned long long)len,
+       cur_prot, copy ? 1 : 0);
+  return 0;
+}
+
+int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,
+                 uint64_t src, bool copy, int* cur, int* max) {
+  uint64_t off_in_page = src & (vm::kPage - 1);
+  uint64_t start = vm::round_down(src);
+  uint64_t len = vm::round_up(size + off_in_page);
+  if (!vm::range_in_guest(start, len)) return 1;
+  if (!copy) prepare_write(start, len);
+  MapInfo mi;
+  if (!map_info(start, &mi)) return 1;
+  int prot = logical_prot(start, mi.prot);
+  // Promote source range to a shared/copy memobj backing entry, then publish into target_task.
+  uint64_t msz = len;
+  uint32_t perm = static_cast<uint32_t>(prot & 7) | (copy ? 0x200000u /*VM_COPY*/ : 0u);
+  uint32_t mport = 0;
+  int kr = make_entry(&msz, start, perm, 0, &mport);
+  if (kr) return kr;
+  uint64_t idx = 0;
+  if (ipc::kobject_of(mport, &idx) != mig::Kobj::kMemEntry) return 4;
+  uint64_t addr = *addr_io;
+  kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, prot);
+  // Release our temporary port (map_entry_remote retained idx).
+  ipc::port_deallocate(mport);
+  if (kr) return kr;
+  *addr_io = addr + off_in_page;
+  *cur = prot;
+  *max = 7;
+  return 0;
+}
+
+bool on_remote_fault(uint64_t fault_addr) {
+  if (!g || fault_addr < kRemoteLo || fault_addr >= kRemoteHi) return false;
+  int self_task = ipc::current_task();
+  int count = g->remote_count;
+  if (count > kRemoteMaps) count = kRemoteMaps;
+  for (int i = count - 1; i >= 0; --i) {
+    const RemoteMap& rm = g->remote[i];
+    if (rm.ready.load(std::memory_order_acquire) != 1) continue;
+    if (rm.target_task != self_task) continue;
+    if (fault_addr < rm.addr || fault_addr >= rm.addr + rm.len) continue;
+    char p[path::kMax + 64];
+    file_of(rm.entry_id, p, sizeof p);
+    bool use_private = rm.copy || rm.immutable;
+    int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
+    if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    void* r = mmap(reinterpret_cast<void*>(rm.addr), rm.len, rm.prot,
+                   (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
+                   static_cast<off_t>(rm.offset));
+    close(fd);
+    if (r == MAP_FAILED) return false;
+    vm::mark(rm.addr, rm.len, true);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace idroid::memobj

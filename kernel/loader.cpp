@@ -28,6 +28,21 @@
 namespace idroid::loader {
 
 SharedCache g_cache;
+uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
+
+const char* default_cache_dir() {
+  static const char* const kCandidates[] = {
+      "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+      "/System/Cryptexes/OS/System/Library/dyld",
+      "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+  };
+  for (const char* dir : kCandidates) {
+    char guest[256], host[path::kMax];
+    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", dir);
+    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return dir;
+  }
+  return kCandidates[0];
+}
 
 namespace {
 
@@ -473,7 +488,7 @@ void patch_shared_cache_fast_svc() {
 }  // namespace
 
 namespace {
-struct KnownFile { uint64_t dev, ino; char path[256]; };
+struct KnownFile { uint64_t dev, ino; char path[512]; };
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -494,9 +509,13 @@ const char* known_path(uint64_t dev, uint64_t ino) {
 }
 
 const char* shared_cache_dir() {
-  // iOS keeps the cache in the OS cryptex; watchOS has none and keeps it on the System volume.
-  static const char* const kDirs[] = {"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-                                      "/System/Library/Caches/com.apple.dyld"};
+  // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
+  static const char* const kDirs[] = {
+      "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+      "/System/Cryptexes/OS/System/Library/dyld",
+      "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+      "/System/Library/Caches/com.apple.dyld",
+  };
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
@@ -624,6 +643,10 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+static uint32_t rd_be32(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
@@ -632,15 +655,38 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   struct stat st;
   fstat(fd, &st);
   uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
+  if (pread(fd, hdr, 32, 0) != 32) { close(fd); return 8; }
+  uint64_t slice_off = 0;
+  if (rd_be32(hdr) == 0xCAFEBABE) {
+    // Universal / Fat Mach-O: pick arm64e (subtype 2) first, falling back to plain arm64 (0).
+    uint32_t nfat = rd_be32(hdr + 4);
+    uint64_t fallback = 0;
+    bool found_e = false, found_fb = false;
+    for (uint32_t i = 0; i < nfat && i < 16; ++i) {
+      uint8_t a[20];
+      if (pread(fd, a, 20, static_cast<off_t>(8 + i * 20)) != 20) break;
+      if (rd_be32(a) != 0x0100000C) continue;
+      uint32_t sub = rd_be32(a + 4) & 0xFFu;
+      uint64_t off = rd_be32(a + 8);
+      if (sub == 2) { slice_off = off; found_e = true; break; }
+      if (!found_fb) { fallback = off; found_fb = true; }
+    }
+    if (!found_e) {
+      if (!found_fb) { close(fd); return 8; }
+      slice_off = fallback;
+    }
+    if (pread(fd, hdr, 32, static_cast<off_t>(slice_off)) != 32) { close(fd); return 8; }
+  }
+  if (rd<uint32_t>(hdr) != 0xFEEDFACF ||
       rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
     close(fd);
     return 8;  // ENOEXEC
   }
   uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
   uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
-  if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(slice_off + 32)) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
+  uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   uint64_t slide = 0, dyld_tramp = 0;
@@ -660,6 +706,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
+    if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
+      platform = rd<uint32_t>(cmds + off + 8);
+    }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
     }
@@ -677,7 +726,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(slice_off + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
@@ -726,6 +775,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
+  out->platform = platform;
+  if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, guest_path);
   out->dev = dev;
@@ -752,9 +803,10 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 
   uint64_t rnd[6];
   getrandom(rnd, sizeof rnd, 0);
+  char exec_apple[path::kMax + 32];
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
   char apple[12][160];
   int napple = 0;
-  snprintf(apple[napple++], 160, "executable_path=%s", guest_path);
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
   snprintf(apple[napple++], 160, "main_stack=0x%llx,0x%llx,0x%llx,0x%llx",
            (unsigned long long)kTop, (unsigned long long)kSize, (unsigned long long)lo, 0ull);
@@ -789,6 +841,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
   ptrs[np++] = 0;
+  ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
   ptrs[np++] = 0;
   sp &= ~15ull;

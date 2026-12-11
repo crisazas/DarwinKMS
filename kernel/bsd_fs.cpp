@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -64,10 +65,34 @@ const Mount kMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
+// macOS mounts: single writable APFS root "/" so firmlinked trees (/Users, /Library,
+// /private, /Applications) match statfs.f_mntonname and F_GETPATH_NOFIRMLINK without
+// split-volume firmlink mismatches; auxiliary volumes carry MNT_DONTBROWSE (0x100000).
+// Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
+const Mount kMacMounts[] = {
+    {"/", "apfs", "/dev/disk0s1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
+    {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
+    {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002},
+    {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
+    {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+};
+
+const Mount* active_mounts(int* count) {
+  if (loader::is_macos()) {
+    *count = sizeof kMacMounts / sizeof kMacMounts[0];
+    return kMacMounts;
+  }
+  *count = sizeof kMounts / sizeof kMounts[0];
+  return kMounts;
+}
+
 const Mount& mount_of(const char* guest) {
-  const Mount* best = &kMounts[0];
+  int n_mounts = 0;
+  const Mount* ms = active_mounts(&n_mounts);
+  const Mount* best = &ms[0];
   size_t best_len = 1;
-  for (const auto& m : kMounts) {
+  for (int i = 0; i < n_mounts; ++i) {
+    const auto& m = ms[i];
     size_t n = strlen(m.on);
     if (n > best_len && strncmp(guest, m.on, n) == 0 && (guest[n] == 0 || guest[n] == '/')) {
       best = &m;
@@ -273,6 +298,34 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
+// Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
+// fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
+constexpr size_t kInoCacheSize = 512;
+struct InoCacheSlot {
+  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+  uint64_t key = 0;
+  char path[256]{};
+};
+InoCacheSlot g_ino_cache[kInoCacheSize];
+
+uint64_t ino_key(int32_t fsid, uint64_t ino) {
+  return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
+}
+
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
+  size_t len = strlen(guest_path);
+  if (len >= sizeof(InoCacheSlot::path)) return;
+  uint64_t k = ino_key(fsid, ino);
+  InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  uint32_t v = s.seq.load(std::memory_order_relaxed);
+  if (v & 1) return;  // another thread is writing this slot
+  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
+  s.key = k;
+  memcpy(s.path, guest_path, len + 1);
+  s.seq.store(v + 2, std::memory_order_release);
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -334,7 +387,31 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
-  if (vol_root) st.st_ino = 2;
+  if (vol_root)
+    st.st_ino = 2;
+  else
+    record_inode_path(mnt.fsid, st.st_ino, guest_path);
+  uint64_t parent_ino = vol_root ? 1 : 2;
+  if (!vol_root && (rc & (0x80u | 0x4000000u))) {
+    const char* slash = strrchr(guest_path, '/');
+    if (slash && slash > guest_path) {
+      char pg[path::kMax], ph[path::kMax];
+      size_t plen = static_cast<size_t>(slash - guest_path);
+      if (plen < sizeof pg) {
+        memcpy(pg, guest_path, plen);
+        pg[plen] = 0;
+        if (strcmp(pg, mnt.on) == 0) {
+          parent_ino = 2;
+        } else if (path::resolve(pg, true, ph) == 0) {
+          struct stat pst{};
+          if (stat(ph, &pst) == 0) {
+            parent_ino = pst.st_ino;
+            record_inode_path(mnt.fsid, parent_ino, pg);
+          }
+        }
+      }
+    }
+  }
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
@@ -345,7 +422,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
-      case 0x80: o.put64(vol_root ? 1 : 2); break;
+      case 0x80: o.put64(parent_ino); break;
       case 0x100: o.put32(0); break;
       case 0x200: ts(st.st_ctim); break;
       case 0x400: ts(st.st_mtim); break;
@@ -362,7 +439,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
-      case 0x4000000: o.put64(vol_root ? 1 : 2); break;
+      case 0x4000000: o.put64(parent_ino); break;
       case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
@@ -394,17 +471,23 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x80: o.put32(1 << 20); break;
         case 0x100: case 0x200: case 0x400: case 0x800: o.put32(0); break;
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
-        case 0x2000: o.ref("Data", 5); break;
+        case 0x2000: {
+          const char* vn = (loader::is_macos() && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
+          o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
+          break;
+        }
         case 0x4000: o.put32(mnt.flags); break;
         case 0x8000: o.ref(mnt.from, static_cast<uint32_t>(strlen(mnt.from) + 1)); break;
         case 0x10000: o.put64(0); break;
         case 0x20000: {
           // capabilities: format, interfaces (valid masks then values)
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
-          // sensitive and preserving, fast statfs, 2TB, hidden files, path from id,
-          // decmpfs, 64-bit ids; getattrlist, readdirattr, renames, locks, xattrs, clone.
-          uint32_t caps[8] = {0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 |
-                                  0x10000 | 0x20000,
+          // sensitive and preserving, fast statfs, 2TB, hidden files, decmpfs, 64-bit ids.
+          // Omit VOL_CAP_FMT_PATH_FROM_ID (0x4000) on macOS where ATTR_CMN_PARENTID returns 2
+          // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
+          const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
+                                    0x2000 | (loader::is_macos() ? 0u : 0x4000u) | 0x10000 | 0x20000;
+          uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
@@ -443,7 +526,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put32(n);
           break;
         }
-        case 0x4: o.put32(0); break;
+        case 0x4: o.put32(vol_root ? 1 : 0); break;
         case 0x8: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
         case 0x10: o.put32(4096); break;
         case 0x20: o.put64(static_cast<uint64_t>(st.st_size)); break;
@@ -467,7 +550,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   uint32_t total = o.var;
-  if (o.overflow && !(options & 0x8 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
+  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
   return Sys::ok();
 }
@@ -682,9 +765,27 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
 const char* mount_point(int32_t fsid) {
-  for (const auto& m : kMounts)
-    if (m.fsid == fsid) return m.on;
+  int n_mounts = 0;
+  const Mount* ms = active_mounts(&n_mounts);
+  for (int i = 0; i < n_mounts; ++i)
+    if (ms[i].fsid == fsid) return ms[i].on;
   return nullptr;
+}
+
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (ino <= 2) return false;
+  uint64_t k = ino_key(fsid, ino);
+  const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+  uint32_t v1 = s.seq.load(std::memory_order_acquire);
+  if ((v1 & 1) || s.key != k) return false;
+  char tmp[sizeof(InoCacheSlot::path)];
+  memcpy(tmp, s.path, sizeof tmp);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (s.seq.load(std::memory_order_relaxed) != v1) return false;
+  size_t len = strnlen(tmp, sizeof tmp - 1);
+  if (len == 0 || len + 1 > cap) return false;
+  memcpy(out, tmp, len + 1);
+  return true;
 }
 
 int32_t volume_dev(const char* host_path) {
@@ -721,12 +822,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_getfsstat64: {
-      constexpr int kCount = sizeof kMounts / sizeof kMounts[0];
-      if (!a[0]) { *out = Sys::ok(kCount); return true; }
+      int n_mounts = 0;
+      const Mount* ms = active_mounts(&n_mounts);
+      if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true; }
       int max = static_cast<int>(a[1] / 2168), k = 0;
-      for (; k < kCount && k < max; ++k) {
-        path::resolve(kMounts[k].on, true, hp);
-        fill_statfs(kMounts[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+      for (; k < n_mounts && k < max; ++k) {
+        path::resolve(ms[k].on, true, hp);
+        fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -1294,8 +1396,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
     case B_setpriority: *out = Sys::ok(); return true;
-    case B_mount: case B_unmount:
-      ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+    case B_mount: case B_unmount: case B_fmount: case B_funmount:
+      if (n == B_mount || n == B_unmount)
+        ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+      else
+        ILOG(kMissing, "%s fd %lld: pretended", bsd_name(n), (long long)a[n == B_fmount ? 1 : 0]);
       *out = Sys::ok();
       return true;
     default:

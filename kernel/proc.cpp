@@ -71,10 +71,11 @@ struct Proc {
   std::atomic<uint32_t> suspend_seq;
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  char path[256];
+  char path[512];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
+  int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   char container[512];            // sandbox data container path, if containerized
@@ -203,7 +204,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports"};
+const char* const kSlotNames[8] = {"personas", "fileports", "audit"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -221,6 +222,7 @@ void init_first(int32_t pid) {
   g->next_pid = pid + 1;
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
+  shared_slot("audit", 16 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -228,6 +230,7 @@ void init_first(int32_t pid) {
   p.host_pid = getpid();
   p.task = 0;
   p.persona = kNoPersona;
+  p.asid = 100000;
   g_self = 0;
 }
 
@@ -510,6 +513,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.ppid = self().pid;
     p.cred = self().cred;
     p.persona = self().persona;
+    p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -535,7 +539,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&which, act + 20, 4);
       ILOG(kLoad, "posix_spawn %s: port action type %d port %#x which %d", gpath, type, port, which);
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
-      else if (type == 4) ipc::registered_set(slot, which, port);       // PSPA_REGISTERED_PORTS
+      else if (type == 2) {                                             // PSPA_AU_SESSION
+        uint64_t asid = 0;
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
+          shm::Hold h(g->lock);
+          g->procs[pslot].asid = static_cast<int32_t>(asid);
+        }
+      } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
   }
@@ -637,6 +647,7 @@ trap::Sys fork() {
     p.ppid = self().pid;
     p.cred = self().cred;
     p.persona = self().persona;
+    p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -725,6 +736,13 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   return 0;
 }
 
+bool assumed_identity(uint32_t* uid, uint32_t* gid) {
+  if (!assumed()) return false;
+  if (uid) *uid = t_cred.euid;
+  if (gid) *gid = t_cred.egid;
+  return true;
+}
+
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
 // kept is whether a process has had one applied, which programs ask about themselves
 // (sandbox_check with no operation) and some insist on.
@@ -758,6 +776,22 @@ uint32_t persona_of_pid(int32_t pid) {
   if (!p) return kNoPersona;
   if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
   return p->persona;
+}
+
+int32_t asid() {
+  int32_t v = self().asid;
+  return v ? v : 100000;
+}
+
+void set_asid(int32_t id) {
+  shm::Hold h(g->lock);
+  self().asid = id ? id : 100000;
+}
+
+int32_t asid_of_pid(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && p->asid) ? p->asid : 100000;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {

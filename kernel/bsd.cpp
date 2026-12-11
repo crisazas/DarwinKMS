@@ -50,6 +50,7 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -201,6 +202,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -320,7 +322,9 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      strncpy(gp<char>(arg), guest, 1024);
+      size_t len = strnlen(guest, 1023);
+      memcpy(gp<char>(arg), guest, len);
+      gp<char>(arg)[len] = '\0';
       return Sys::ok();
     }
     case 48:   // F_NOCACHE
@@ -1184,17 +1188,78 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
     case B_ioctl: {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
-      if (static_cast<uint32_t>(a[1]) == 0x40487413u)
-        return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
-      if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
-        return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
+      const uint32_t req = static_cast<uint32_t>(a[1]);
+      const int fd = static_cast<int>(a[0]);
+      if (req == 0x40487413u) {  // TIOCGETA
+        if (!isatty(fd)) return Sys::fail(d::ENOTTY_);
+        if (a[2]) {
+          // Darwin 64-bit struct termios (72 bytes): 4x u64 flags, 20x cc, 4B pad, 2x u64 speeds.
+          uint8_t t[72] = {};
+          uint64_t f[4] = {0x302 /*ICRNL|IXON*/, 0x3 /*OPOST|ONLCR*/, 0x4b00 /*CREAD|CS8*/,
+                           0x5cb /*ECHO|ICANON|ISIG|IEXTEN*/};
+          memcpy(t, f, 32);
+          t[32 + 0] = 4;    // VEOF
+          t[32 + 3] = 0x7f; // VERASE
+          t[32 + 5] = 0x15; // VKILL
+          t[32 + 8] = 3;    // VINTR
+          t[32 + 9] = 0x1c; // VQUIT
+          t[32 + 10] = 0x1a;// VSUSP
+          t[32 + 16] = 1;   // VMIN
+          uint64_t sp[2] = {38400, 38400};
+          memcpy(t + 56, sp, 16);
+          memcpy(gp<void>(a[2]), t, sizeof t);
+        }
+        return Sys::ok();
       }
-      switch (static_cast<uint32_t>(a[1])) {
+      if (req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)  // TIOCSETA / W / F
+        return isatty(fd) ? Sys::ok() : Sys::fail(d::ENOTTY_);
+      if (req == 0x40087468u)  // TIOCGWINSZ
+        return host(ioctl(fd, 0x5413, gp<void>(a[2])));
+      if (req == 0x80087467u)  // TIOCSWINSZ
+        return host(ioctl(fd, 0x5414, gp<void>(a[2])));
+      if (req == 0x20007454u)  // TIOCPTYGRANT
+        return Sys::ok();
+      if (req == 0x20007452u) {  // TIOCPTYUNLK -> Linux TIOCSPTLCK(0)
+        int unlock = 0;
+        return host(ioctl(fd, 0x40045431u, &unlock));
+      }
+      if (req == 0x40807453u) {  // TIOCPTYGNAME -> Linux TIOCGPTN -> "/dev/pts/N"
+        unsigned int ptn = 0;
+        if (ioctl(fd, 0x80045430u, &ptn) != 0) return Sys::fail(d::err(errno));
+        char pty[128] = {};
+        snprintf(pty, sizeof pty, "/dev/pts/%u", ptn);
+        if (a[2]) memcpy(gp<void>(a[2]), pty, sizeof pty);
+        return Sys::ok();
+      }
+      if (req == 0x20007461u)  // TIOCSCTTY -> Linux TIOCSCTTY
+        return host(ioctl(fd, 0x540Eu, 0));
+      if (req == 0x40047477u) {  // TIOCGPGRP -> Linux TIOCGPGRP
+        return host(ioctl(fd, 0x540Fu, gp<void>(a[2])));
+      }
+      if (req == 0x80047476u) {  // TIOCSPGRP -> Linux TIOCSPGRP
+        return host(ioctl(fd, 0x5410u, gp<void>(a[2])));
+      }
+      switch (req) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
           if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
           return Sys::ok();
+        case 0x80187301u: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }
+          if (!a[2]) return Sys::fail(d::EFAULT_);
+          uint64_t out_fd_ptr = 0;
+          memcpy(&out_fd_ptr, gp<uint8_t>(a[2]) + 16, 8);
+          if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
+          int pfd[2];
+          if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
+          static int g_fsevents_wr[8];
+          static int g_fsevents_n = 0;
+          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
+          int32_t rfd = pfd[0];
+          memcpy(gp<uint8_t>(out_fd_ptr), &rfd, 4);
+          return Sys::ok();
+        }
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
@@ -1445,6 +1510,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
       return Sys::ok();
     case B_csops: case B_csops_audittoken: return csops(c, a);
+    case B_ptrace:
+      // PT_DENY_ATTACH (31): no debugger is attached; accept cleanly.
+      return a[0] == 31 ? Sys::ok() : Sys::fail(d::EPERM_);
     case B___mac_syscall: {
       const char* policy = gstr(a[0]);
       uint32_t call = static_cast<uint32_t>(a[1]);
@@ -1522,7 +1590,44 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
         return Sys::ok();
       }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 5) {
+        // SYSCALL_EXTENSION_ISSUE: {ext_class, type, subject, flags, out_buf, pid, pidversion}.
+        // Callers (notably secinitd via sandbox_extension_issue_file_to_process) expect a
+        // non-empty NUL-terminated token written into out_buf (libsystem_sandbox allocates 0x3ff0).
+        uint64_t args[7];
+        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        const char* cls = args[0] ? gstr(args[0]) : "com.apple.app-sandbox.read-write";
+        const char* subj = args[2] ? gstr(args[2]) : "";
+        char tok[2048];
+        int n = snprintf(tok, sizeof tok,
+                         "0000000000000000000000000000000000000000000000000000000000000000;"
+                         "00;00000000;00000000;00000000;000000000000001a;%s;01;0;%s",
+                         cls, subj);
+        size_t len = (n > 0 && static_cast<size_t>(n) < sizeof tok) ? static_cast<size_t>(n) + 1
+                                                                    : sizeof tok;
+        tok[len - 1] = '\0';
+        if (!args[4] || !vm::range_in_guest(args[4], len)) return Sys::fail(d::EFAULT_);
+        memcpy(gp<uint8_t>(args[4]), tok, len);
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 6) {
+        // SYSCALL_EXTENSION_CONSUME: {token, token_len, int64_t* handle_out}.
+        uint64_t args[3];
+        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        if (args[2] && vm::range_in_guest(args[2], 8)) {
+          static std::atomic<int64_t> next_ext_handle{1};
+          int64_t h = next_ext_handle.fetch_add(1, std::memory_order_relaxed);
+          memcpy(gp<uint8_t>(args[2]), &h, 8);
+        }
+        return Sys::ok();
+      }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "Quarantine") == 0) {
+        if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
+      }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
     }
@@ -1590,7 +1695,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ETIMEDOUT_);
     }
     case B_gettid: {
-      // gettid(uid*, gid*): per-thread credentials; none set
+      // gettid(uid*, gid*): per-thread credentials (pthread_getugid_np)
+      uint32_t uid = 0, gid = 0;
+      if (proc::assumed_identity(&uid, &gid)) {
+        if (a[0]) memcpy(gp<uint8_t>(a[0]), &uid, 4);
+        if (a[1]) memcpy(gp<uint8_t>(a[1]), &gid, 4);
+        return Sys::ok(0);
+      }
       if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
       if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
       return Sys::fail(d::ESRCH_);
@@ -1628,11 +1739,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       proc::on_exit(6);
       _exit(134);
     }
-    case B_fsgetpath: {
-      // fsgetpath(buf, size, fsid_t*, objid)
+    case B_fsgetpath:
+    case B_fsgetpath_ext: {
+      // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
+      char cached[path::kMax];
       const char* known = loader::known_path(fsid[0], a[3]);
+      if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached))
+        known = cached;
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
