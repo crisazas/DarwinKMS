@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1292,6 +1293,17 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
   return 0;
 }
 
+static bool wait_remote_slot(const RemoteMap& rm) {
+  // Bounded async-signal-safe wait: avoids an unbounded spin inside SIGSEGV if the
+  // realizing thread stalls or faults unexpectedly (up to ~200 ms).
+  struct timespec ts{0, 100000};  // 100 us
+  for (int i = 0; i < 2000; ++i) {
+    if (rm.state.load(std::memory_order_acquire) != 2) return true;
+    nanosleep(&ts, nullptr);
+  }
+  return rm.state.load(std::memory_order_acquire) != 2;
+}
+
 bool on_remote_fault(uint64_t fault_addr) {
   if (!g || fault_addr < kRemoteLo || fault_addr >= kRemoteHi) return false;
   int self_task = ipc::current_task();
@@ -1302,16 +1314,12 @@ bool on_remote_fault(uint64_t fault_addr) {
     if (rm.target_task != self_task) continue;
     if (fault_addr < rm.addr || fault_addr >= rm.addr + rm.len) continue;
     if (st == 2) {
-      // Another thread in this task is realizing this mapping: wait until it finishes and retry.
-      while (rm.state.load(std::memory_order_acquire) == 2) {}
-      return true;
+      // Another thread in this task is realizing this mapping: wait briefly and retry.
+      return wait_remote_slot(rm);
     }
     uint32_t exp = 1;
     if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
-      if (exp == 2) {
-        while (rm.state.load(std::memory_order_acquire) == 2) {}
-        return true;
-      }
+      if (exp == 2) return wait_remote_slot(rm);
       continue;
     }
     int32_t eid = rm.entry_id;

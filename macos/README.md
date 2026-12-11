@@ -2,93 +2,73 @@
 
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-Dedicated workspace for the **macOS ARM64** (`27.2.1`, build `26B131`) track inside [`DarwinKMS`](https://github.com/crisazas/DarwinKMS), verified on **Samsung Galaxy S25** (`SM-S931B`, Snapdragon 8 Elite / SM8750 / Adreno 830, `1080x2340@120 Hz` LTPO OLED, Android 15 / One UI, GKI 6.6.127, locked bootloader + temporary `dfroot`).
+Documentation for the experimental **macOS ARM64** (`27.2.1`, build `26B131`, `MacBookAir10,1`) userspace target in [`DarwinKMS`](https://github.com/crisazas/DarwinKMS), verified on **Samsung Galaxy S25** (`SM-S931B`, Snapdragon 8 Elite / SM8750 / Adreno 830, `1080x2340@120 Hz` LTPO OLED, Android 17 / One UI, Android 15 GKI 6.6.127 kernel, locked bootloader).
 
-## Architecture (2-Layer Design)
+> **Scope & honesty:** This runs macOS ARM64 **userspace** binaries over `ikernel` (a clean-room XNU syscall/Mach/IOKit layer, with no CPU emulation or hypervisor). It is an experimental proof-of-concept, not a daily-driver desktop OS. **No Apple firmware or binaries are included in this repository.**
 
-1. **Layer 2 (`oneos/` — reused unchanged):**
-   - `oneos-ios-drm` — direct atomic DRM/KMS scanout on `/dev/dri/card0` (`1080x2340@120 Hz`, zero-copy linear PRIME buffers via `@idroid-display`, native C `/dev/watchdog` feeder, `Vol+ + Vol-` 1.5 s emergency return to One UI).
-   - `oneos-turnip-exec` + `gpu-host` (`@macos-gpu`) — private mount-namespace Mesa Turnip KGSL Vulkan driver for Adreno 830 (`reims-vgpu` Metal-to-Vulkan translation; One UI's `/vendor/lib64/hw/vulkan.adreno.so` is never modified).
-   - `oneos-ios-audio` — Qualcomm PAL speaker audio bridge.
-2. **Layer 1 (`kernel/` — `ikernel`):**
-   - Minimal, strictly Darwin-generic diff against upstream `tiann/iDroid` (zero Android/sysfs logic in `ikernel`).
-   - Key macOS-enabling Darwin primitives: `kern.hostid` sysctl, `Quarantine` `ENOATTR` semantics, `Sandbox` extension issue/consume (`__mac_syscall("Sandbox", 5/6)`), length-safe `F_GETPATH` copy, lock-free `fsgetpath`/`fsgetpath_ext` inode cache, XNU `getattrlist` volume-attribute ABI ordering + real parent-inode resolution, Darwin PTY ioctls (`TIOCGETA`..`TIOCSPGRP`), and desktop `IOHIDEventService` keyboard (`IDKY`) + rotatable touch-as-trackpad pointer (`IDTC`, `--touch-rotate 0|90|180|270`).
+## Two Ways to Run macOS in DarwinKMS
+
+### 1. Unrooted App Mode (`app/`, `tools/fwprep/`, `kernel/`) — *Recommended*
+- Runs inside the ordinary unprivileged Android app — **no root and no Turnip required**.
+- Uses the stock Adreno 830 Vulkan driver via `gpu-host` (`reims-vgpu` + `metal2vulkan`, universal `arm64e`/`arm64` `reims-graphics.bundle`).
+- Unified firmware preparation lives in `tools/fwprep` (`fwprep data -root DIR` auto-detects macOS roots):
+  - Keeps `System Integrity Protection is engaged.` (`B_csrctl` reports SIP active).
+  - Enforces macOS SSV (`EROFS` on System writes, `EXDEV` on cross-volume hard links from sealed System, `0444`/`0555` host permissions on sealed backing files, SSV policy fixed once at boot from host-selected `identity`).
+  - Preserves original Mac firmware fuse properties and verbatim `com.apple.mobileactivationd` launch policy.
+  - Installs zero iDroid jobs under `/System`; desktop backdrop helper runs strictly from Data-volume Aqua LaunchAgent `/Library/LaunchAgents/dev.idroid.macos.desktop.plist`.
+  - Idempotent on re-run (`writePlistIfMissing` preserves existing user password hash and Dock customizations).
+- Native landscape display (`2340x1080`), relative touch-as-trackpad cursor, and on-screen keyboard overlay.
+- Submitted upstream as [tiann/iDroid#431](https://github.com/tiann/iDroid/pull/431).
+
+### 2. OneOS / Direct DRM-KMS Mode (`oneos/`, `macos/`) — *Galaxy S25, Temporary Root*
+- Uses a 2-layer design that keeps `ikernel` Darwin-generic while Layer 2 host daemons take over the display directly:
+  - `oneos-ios-drm` — atomic DRM/KMS scanout on `/dev/dri/card0` (`1080x2340@120 Hz`, zero-copy linear PRIME buffers via `@idroid-display`, native C `/dev/watchdog` feeder, `Vol+ + Vol-` 1.5 s recovery to One UI).
+  - `oneos-turnip-exec` + `gpu-host` — private mount-namespace Mesa Turnip KGSL Vulkan driver (One UI's `/vendor/lib64/hw/vulkan.adreno.so` is never modified).
+  - `oneos-ios-hw` — SM8750 thermal/hardware telemetry over `@darwinkms-hw`.
+  - `oneos-ios-audio` — Qualcomm PAL speaker bridge (wired for iOS; macOS routing still open).
+- **Requires temporary root** (`dfroot`) and pauses `zygote`/`system_server` + SurfaceFlinger in `--full` mode.
 
 ## Repository Layout
 
 ```text
 DarwinKMS/
-├── kernel/, gpu/, guest/   # Upstream tiann/iDroid (minimal Darwin-generic diff)
-├── oneos/                  # Shared Layer 2 DRM/KMS, Turnip KGSL & audio daemons (untouched)
+├── kernel/, app/, gpu/       # ikernel, Android app (landscape + trackpad + keyboard), gpu-host & Metal bundle
+├── tools/fwprep/             # Single-source-of-truth firmware preparation (iOS, watchOS, macOS)
+├── oneos/                    # Layer 2 DRM/KMS, Turnip KGSL, hardware & audio daemons (S25 root mode)
 ├── macos/
-│   ├── tools/macprep/      # macOS IPSW extractor, dyld_shared_cache patcher, IORegistry builder, launchd.plist pruner
+│   ├── tools/macprep/        # Legacy standalone macOS prep tool (being consolidated into tools/fwprep)
 │   └── scripts/
-│       ├── build-macprep.sh    # Build macprep (host + android-arm64)
-│       ├── macos-stage.sh      # Stage CLI/GUI rootfs, core apps, and local 'darwin' user onto /data/local/tmp/macos
-│       ├── macos-boot-cli.sh   # Phase 1 headless launchd + CLI boot test
-│       ├── macos-run.sh        # Run a single macOS ARM64 binary directly under ikernel
-│       └── macos-switch.sh     # Live DRM/KMS display takeover on S25 with clean One UI recovery
-└── CREDITS.md              # Upstream and MIT acknowledgments
+│       ├── macos-stage.sh    # Stage rootfs onto /data/local/tmp/macos (OneOS mode)
+│       ├── macos-boot-cli.sh # Headless launchd + CLI boot test
+│       ├── macos-run.sh      # Run a single macOS ARM64 binary directly under ikernel
+│       └── macos-switch.sh   # Live DRM/KMS display takeover on S25 with One UI recovery
+└── CREDITS.md                # Upstream and third-party acknowledgments
 ```
 
-## Verified Milestones
+## Verified Milestones (Galaxy S25)
 
-### Phase 0 & Phase 1 — Image Prep, `launchd`, and CLI
-- Extracted macOS `27.2.1` (`26B131`) IPSW (`UniversalMac_27.2.1_26B131_Restore.ipsw`) with `macprep`, patched `dyld_shared_cache_arm64e`, built Mac `j313ap` IORegistry (`registry.bin`), and pruned `launchd.plist`.
-- Booted full `/sbin/launchd` + core system daemons (`logd`, `notifyd`, `cfprefsd`, `opendirectoryd`, `securityd`, `runningboardd`, `diskarbitrationd`, `configd`) and native ARM64 CLI (`/bin/zsh`, `/usr/bin/sw_vers`, `/usr/bin/uname`).
-
-### Phase 2 — Native `WindowServer`, Login Screen, Desktop Session, HID & Live DRM/KMS
-- **GPU & Login Screen:** `WindowServer` renders macOS `27.2.1` Liquid Glass Login Screen natively at `1080x2340` on Adreno 830 via Turnip KGSL (`reims-vgpu`).
-- **HID & Authentication:** `IDKY` keyboard input and `IDTC` touch-as-trackpad pointer (relative movement + tap-to-click) work end-to-end through `hidd` → `WindowServer`; `authd` + `opendirectoryd` authenticate the local `darwin` (`UID 501`) account (`darwin` / `darwin`).
-- **Post-Login Desktop Session (`gui/501`):** `loginwindow` transitions into the per-user `launchd` session and runs `WindowManager`, `Dock`, `Finder`, `ControlCenter`, `SystemUIServer`, `WallpaperAgent`, `Spotlight`, `NotificationCenter`, `iconservicesd`/`iconservicesagent`, and `secinitd` with zero `invalid container extension`, `Quarantine`, or `F_GETPATH` crashes.
-- **Live DRM/KMS Takeover on S25:** `macos/scripts/macos-switch.sh` pauses SurfaceFlinger + `vendor.qti.hardware.display.composer`, attaches `oneos-ios-drm` to `/dev/dri/card0` (`1080x2340@120 Hz`, zero-copy linear PRIME atomic+fence_wait via `@idroid-display`), scans out live macOS frames directly to the S25 OLED, and restores One UI cleanly with zero stranded processes.
-
-### Phase 3 — Landscape GPU Rotation, SW Arrow Cursor, Top MenuBar, LaunchServices, Real Apps & Wallpaper
-- **Landscape Orientation (`270°` CCW = `2340x1080` / `1170x540 @2x` Retina):** `SLSSetDisplayRotation(CGMainDisplayID(), 270)` rotates `WindowServer` directly on the Adreno 830 GPU via `reims-graphics`'s `RgfxRotatedSurface` into the `1080x2340` physical `AHardwareBuffer` (zero changes to `oneos-ios-drm`), paired with `ikernel --touch-rotate 270` for matching landscape trackpad movement.
-- **Native Metal Software Arrow Cursor on Layer 1:** Advertising `IOMFBNumLayers = {MaxNumLayers: 1, FullFrameRequired: true}` in `macprep` (`registry.go`) + `CAUseSWCursor = true` + `CA_DISABLE_SCL_CURSOR = 1` composites the native macOS arrow cursor directly into the Layer 1 swapchain (zero-copy PRIME compatible).
-- **Top macOS MenuBar & Desktop Wallpaper:** Disabling `MenuBar/MenuBarQFA` via `/Library/Preferences/FeatureFlags/Domain/MenuBar.plist` restores the classic top MenuBar (` Finder/Terminal File Edit View Window Help`). Both the Login Screen and Aqua Desktop display `DefaultAerial.jpg` (Golden Gate sunset) in landscape.
-- **LaunchServices (`lsd`), RunningBoard & Real macOS GUI Apps:** Fixed XNU `getattrlist` volume-attribute ABI packing (`kVolOrder[]`), real `parent_ino` lookup, unified writable `"Macintosh HD"` mount (eliminating Finder's home-folder alert), and Darwin PTY ioctls (`TIOCGETA`..`TIOCSPGRP`). `lsd` indexes 174 bundles & 209 plugins with zero crashes, and `/usr/bin/open` launches real macOS apps (`Calculator.app`, `Terminal.app`, etc.) via `runningboardd`.
-- **Live `--full` Mode Verified on S25:** Verified up to **57.5 fps** zero-copy linear PRIME (`1080x2340@120 Hz` OLED, `0% Android UI`, native C `/dev/watchdog`, S25 thermal guard) with clean `Vol+ + Vol-` One UI recovery.
+- **Boot, SIP & Sockets:** Full `/sbin/launchd` + core system daemons boot cleanly with `System Integrity Protection is engaged.`, zero `fchownat()` socket errors (fixed via Linux special-file `user.*` xattr `EPERM` handling — merged upstream in [tiann/iDroid#495](https://github.com/tiann/iDroid/pull/495)), zero idle spin-loops (≤ 8% idle CPU, ~52 °C).
+- **Metal-on-Vulkan Aqua Desktop:** `WindowServer` renders macOS `27.2.1` LoginWindow and Aqua Desktop at **60–67 FPS** in the unrooted app on stock Adreno 830 Vulkan (and up to **57.5 FPS** zero-copy linear PRIME in `--full` KMS mode), with Golden Gate wallpaper, top MenuBar (` Finder File Edit View Window Help`), Finder (`Macintosh HD` silver drive icon), and Liquid Glass Dock with **real `.app` bundle icons** (Finder, Terminal, TextEdit, Calculator, Activity Monitor, System Settings, Trash).
+- **Core Darwin & Terminal Primitives:** `kern.hostid`, `Quarantine` `ENOATTR`, `Sandbox` extension issue/consume, length-safe `F_GETPATH`, verified `fsgetpath`/`fsgetpath_ext` inode cache (rejects replaced/stale inodes), XNU `getattrlist` volume packing, bounded cross-task `memobj` remote-mapping lifecycle (`task_gone` + `on_unmap` + bounded SIGSEGV wait), and full Darwin↔Linux `termios` translation (`TIOCGETA` / `TIOCSETA` / `TIOCSETAW` / `TIOCSETAF`) verified with real raw/cooked PTY I/O.
 
 ## Default Credentials & Controls
 
 - **Local macOS user:** `darwin` (UID `501`, GID `20`)
-- **Password:** `darwin`
-- **Orientation & Trackpad:** Landscape `270°` CCW (camera left, USB-C right); slide to move cursor, tap to click (`--touch-rotate 0|90|180|270` on `macos-switch.sh`).
-- **Return to One UI from device (works even if USB is unplugged):** hold **Vol+ + Vol- for 1.5 s** (or `Ctrl+C` in the host terminal).
+- **Password:** `darwin` (preserved across re-runs of `fwprep data` if changed)
+- **App Mode controls:** Landscape display; slide to move cursor, tap to click, keyboard icon at bottom-right toggles on-screen keyboard.
+- **OneOS / KMS Mode escape (works even unplugged):** hold **Vol+ + Vol- for 1.5 s** (or `Ctrl+C` in host terminal) to return cleanly to One UI.
 
-## Reproduction Steps
-
-1. **Build `ikernel` (Android ARM64) and `macprep`:**
-   ```bash
-   cmake --build build/android --target ikernel -j$(nproc)
-   ./macos/scripts/build-macprep.sh
-   ```
-2. **Stage Phase 1 (CLI) and Phase 2 (GUI + local `darwin` user) onto `/data/local/tmp/macos`:**
-   ```bash
-   ./macos/scripts/macos-stage.sh cli
-   ./macos/scripts/macos-stage.sh gui
-   # Or re-provision only the 'darwin' account & Desktop preference seeds:
-   ./macos/scripts/macos-stage.sh user
-   ```
-3. **Switch the Galaxy S25 display live to macOS ARM64:**
-   ```bash
-   ./macos/scripts/macos-switch.sh --full    # recommended: 0% Android UI, C /dev/watchdog, thermal guard
-   # or for quick display testing without stopping zygote:
-   ./macos/scripts/macos-switch.sh --fast
-   ```
-
-## Safety Rules (Non-Negotiable)
+## Safety Rules (OneOS / KMS Mode — Non-Negotiable)
 
 - **Never** modify `persist.sys.disable_rescue` (Android Rescue Party stays intact).
-- **Never** write persistently to `/system`, `/vendor`, or `/data/local/tmp/idroid` (everything lives under `/data/local/tmp/macos`).
-- Always preserve the native C `/dev/watchdog` feeder (`oneos-ios-drm --watchdog`), S25 `battery/lrp` thermal guard, and `Vol+ + Vol- (1.5 s)` One UI escape.
+- **Never** write persistently to `/system`, `/vendor`, or `/data/local/tmp/idroid`.
+- Always preserve the native C `/dev/watchdog` feeder (`oneos-ios-drm --watchdog`) and `Vol+ + Vol- (1.5 s)` One UI escape.
 
-## Open Items / Help Wanted
+## Current Limitations / Open Items
 
-Contributions welcome! The biggest remaining polish items are:
-
-- **Dock `.app` Bundle Icons (`IconServices` / `Dock`):** Finder's `Macintosh HD` icon and Dock's Trash render in full color, while `.app` tiles in the Dock still draw dashed rounded-square placeholders even with `IconServices/debug_placeholder_icons = false`.
-- **Sandboxed `.appex` / `.xpc` Extensions (`secinitd`):** App extensions such as `WallpaperImageExtension.appex` and `WindowManagerControlsExtension.appex` currently abort in `libsystem_secinit.dylib` with `AppSandboxUtilRealPathForPath(mainExecutableBundlePath) failed` (fixing `secinitd` path resolution will unlock native `ExtensionKit` wallpapers and widgets).
-- **Interactive Shell inside `Terminal.app`:** PTY ioctls (`forkpty`) succeed and `Terminal.app` opens cleanly, while `/usr/bin/login -fp darwin` session handoff to `/bin/zsh` still needs polish.
-- **Hardware Input & Audio:** External USB/Bluetooth keyboard & mouse passthrough and CoreAudio → `oneos-ios-audio` (Qualcomm PAL) routing.
+- **First-run in-app `SetupActivity` install for macOS:** `fwprep install` and `fwprep data` are implemented and unit-tested, but an end-to-end fresh download + install through Android's `SetupActivity` UI has not yet been tested (verified on a prepared root).
+- **CPU-only macOS rendering path:** Only Vulkan hardware rendering has been verified on device; CPU fallback for macOS `WindowServer` is untested.
+- **Audio on macOS:** CoreAudio → Android speaker (`App Mode`) and `oneos-ios-audio` (`OneOS Mode`) are not yet wired for macOS.
+- **External Hardware Keyboard & Mouse:** Physical USB/Bluetooth keyboard and mouse passthrough in App Mode still needs wiring beyond touch-as-trackpad + on-screen keyboard.
+- **Sandboxed `.appex` Extensions (`secinitd`):** Some ExtensionKit extensions (e.g. `WallpaperImageExtension.appex`) still fail container/entitlement checks, which is why the Aqua LaunchAgent sets the static backdrop.
+- **Script Consolidation:** `macos/scripts/macos-stage.sh` and `macos/tools/macprep/` should be unified onto `tools/fwprep` so OneOS mode does not duplicate preparation code.

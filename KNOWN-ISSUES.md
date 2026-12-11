@@ -1,9 +1,31 @@
 # Known issues
 
-Read this before reporting. Please don't open a new issue for what is listed here; if you have
-something new about one, add it with your logs to the issue named.
+Read this before reporting. Please don't open a new issue for what is listed here.
 
-## First boot stuck (v0.1)
+## DarwinKMS-specific requirements & known issues
+
+DarwinKMS is an experimental fork of [tiann/iDroid](https://github.com/tiann/iDroid) with two distinct operating modes. Do not confuse their requirements:
+
+- **OneOS / Direct DRM-KMS mode (`oneos/`, `macos/scripts/macos-switch.sh`) requires temporary root:**
+  - Verified only on **Samsung Galaxy S25 (`SM-S931B`, Snapdragon 8 Elite / Adreno 830, Android 17 / GKI 6.6.127)** with temporary root (`dfroot`, locked bootloader).
+  - `--full` mode stops Android's `zygote`, `system_server`, and `SurfaceFlinger` to scan out directly to `/dev/dri/card0`. Hold **Vol+ + Vol- for 1.5 s** to restore One UI if needed.
+- **Experimental macOS 27.2.1 (`MacBookAir10,1`) target (App Mode & KMS Mode):**
+  - Runs macOS ARM64 **userspace** over `ikernel` (not a full Mac/XNU kernel). Kernel extensions, virtualization, iCloud/Apple ID services, and encrypted App Store apps are unsupported.
+  - **No macOS audio yet** (speaker output is currently wired only for iOS).
+  - **No external USB/Bluetooth keyboard or mouse passthrough in App Mode yet** (use touch-as-trackpad and the on-screen keyboard button).
+  - **First-run `SetupActivity` download/install for macOS** and **CPU-only macOS rendering** have not been tested end-to-end yet (tested with a prepared root on Adreno 830 stock Vulkan).
+  - Some sandboxed ExtensionKit `.appex` plugins still abort in `secinitd`.
+- **No prebuilt DarwinKMS APK releases yet:**
+  - Building from source requires Android NDK 29 and Go 1.26 (plus macOS/Xcode only if rebuilding `reims-graphics.bundle` locally).
+  - Any future standalone DarwinKMS binary release will ship **no Apple software** and will rename the app label, Android package name, and icon per [TRADEMARKS.md](TRADEMARKS.md).
+
+---
+
+## Upstream iDroid (App Mode) known issues
+
+The items below are inherited from upstream [tiann/iDroid](https://github.com/tiann/iDroid) and apply to unrooted iOS App Mode (issue numbers refer to `tiann/iDroid`).
+
+### First boot stuck (v0.1)
 
 On v0.1, a boot that stays on the Apple logo or "Starting iOS for the first time" has three known
 causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
