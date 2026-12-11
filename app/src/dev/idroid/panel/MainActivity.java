@@ -35,6 +35,8 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private HomeReady homeReady;
     private boolean watch;
+    private boolean mac;
+    private MacControls macControls;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -43,6 +45,15 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         all.addView(new WatchCase(this, panel, () -> link));
+        return all;
+    }
+
+    /** macOS desktop overlay around the panel: floating IME keyboard + Mac modifier bar. */
+    private android.view.View withMacControls(PanelView panel) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(panel);
+        macControls = new MacControls(this, () -> link);
+        all.addView(macControls);
         return all;
     }
 
@@ -69,13 +80,20 @@ public final class MainActivity extends Activity {
 
         audio = getSystemService(android.media.AudioManager.class);
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+        Device device = Device.current(this);
+        watch = device == Device.WATCH;
+        mac = device == Device.MAC;
+        setRequestedOrientation(mac
+                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        watch = Device.current(this) == Device.WATCH;
-        // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
-        if (!watch) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
+        // Only iPhone has HomeReady (SpringBoard); Watch and Mac fade in on their own.
+        if (device == Device.PHONE) homeReady = new HomeReady(this, panel);
+        if (watch) setContentView(withWatchCase(panel));
+        else if (mac) setContentView(withMacControls(panel));
+        else setContentView(panel);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -90,9 +108,13 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
+    /** A back with no gesture to follow: close macOS IME if open; nothing on iOS; else out of the app. */
     private void backWithoutGesture() {
-        if (!panel.showsIos()) moveTaskToBack(true);
+        if (macControls != null && macControls.isKeyboardOpen()) {
+            macControls.setKeyboardOpen(false);
+            return;
+        }
+        if (mac || !panel.showsIos()) moveTaskToBack(true);
     }
 
     /**
@@ -110,8 +132,8 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        // iOS has no back from the right edge; macOS uses Android back directly.
+                        following = !mac && e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
                     @Override
@@ -150,6 +172,7 @@ public final class MainActivity extends Activity {
             if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture();
             return true;
         }
+        if (macControls != null && macControls.handleKeyEvent(e)) return true;
         int usage;
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_VOLUME_UP: usage = watch ? PanelLink.USAGE_HOME : PanelLink.USAGE_VOLUME_UP; break;
