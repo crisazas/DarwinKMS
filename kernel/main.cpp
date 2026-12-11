@@ -14,6 +14,7 @@
 
 #include "battery.h"
 #include "gpu.h"
+#include "host_hw.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "commpage.h"
@@ -183,6 +184,8 @@ int main(int argc, char** argv) {
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
+  else if (!battery_socket)
+    host_hw::start_battery_feeder();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
