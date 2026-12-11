@@ -333,6 +333,12 @@ im.crop((x0, y0, x0 + tw, y0 + th)).save(sys.argv[2], quality=90, optimize=True)
 PY
         [ -f "${tmpdir}/wallpaper.jpg" ] && adb_cmd push "${tmpdir}/wallpaper.jpg" "${DST}/root/Library/Application Support/DarwinKMS/wallpaper.jpg" >/dev/null
     fi
+    # Stage Internal.icns as .VolumeIcon.icns so Finder renders the Macintosh HD disk icon without kextd
+    if [ -f "${ROOT_SRC}/System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns" ]; then
+        adb_cmd push "${ROOT_SRC}/System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns" \
+            "${DST}/root/System/Volumes/Data/.VolumeIcon.icns" >/dev/null
+        adb_cmd shell "su -c 'cp \"${DST}/root/System/Volumes/Data/.VolumeIcon.icns\" \"${DST}/root/.VolumeIcon.icns\" && chmod 644 \"${DST}/root/System/Volumes/Data/.VolumeIcon.icns\" \"${DST}/root/.VolumeIcon.icns\"'"
+    fi
     adb_cmd push "${tmpdir}/com.darwinkms.desktop.plist" "${DST}/root/System/Library/LaunchAgents/com.darwinkms.desktop.plist" >/dev/null
     # Ensure WindowServer disables Layer-2 SCL HW cursor via EnvironmentVariables
     if adb_cmd pull "${DST}/root/System/Library/LaunchDaemons/com.apple.WindowServer.plist" "${tmpdir}/ws.plist" >/dev/null 2>&1; then
