@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,14 +47,14 @@ constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW s
 constexpr uint64_t kHostPage = 4096;
 
 struct RemoteMap {
-  // 0 = free, 1 = pending (holds +1 ref on entry_id), 2 = busy (realizing/cancelling),
+  // 0 = free, 1 = pending (holds +1 ref on entry_id), 2 = busy (realizing/cancelling/trimming),
   // 3 = initializing under g->lock.
   std::atomic<uint32_t> state;
-  int32_t target_task;
+  std::atomic<int32_t> target_task;
   int32_t entry_id;
   int32_t prot;
-  uint64_t addr;
-  uint64_t len;
+  std::atomic<uint64_t> addr;
+  std::atomic<uint64_t> len;
   uint64_t offset;
   bool copy;
   bool immutable;
@@ -95,6 +96,92 @@ struct LocalGuard {
   LocalGuard() { while (g_local_lock.test_and_set(std::memory_order_acquire)) {} }
   ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
 };
+
+// Per-process record of recently realized remote mappings. Allows a peer thread whose first-access
+// SIGSEGV arrived before realization completed to retry once even after the pending slot is freed,
+// while still letting genuine protection faults report SIGSEGV on the immediate second fault.
+struct CompletedRemote {
+  uint64_t lo, hi;
+  uint64_t gen;  // 0 = empty
+};
+
+constexpr int kCompletedRemote = 64;
+CompletedRemote g_completed[kCompletedRemote];
+uint32_t g_completed_next = 0;
+uint64_t g_completed_gen = 0;
+std::atomic_flag g_completed_lock = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t> g_completed_count{0};
+
+struct CompletedGuard {
+  CompletedGuard() { while (g_completed_lock.test_and_set(std::memory_order_acquire)) {} }
+  ~CompletedGuard() { g_completed_lock.clear(std::memory_order_release); }
+};
+
+void record_completed_remote(uint64_t lo, uint64_t hi) {
+  CompletedGuard cg;
+  uint64_t gen = ++g_completed_gen;
+  CompletedRemote& slot = g_completed[g_completed_next++ % kCompletedRemote];
+  if (slot.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
+  slot = {lo, hi, gen};
+}
+
+void invalidate_completed_remote(uint64_t u0, uint64_t u1) {
+  if (g_completed_count.load(std::memory_order_relaxed) == 0) return;
+  CompletedGuard cg;
+  for (int i = 0; i < kCompletedRemote; ++i) {
+    CompletedRemote& s = g_completed[i];
+    if (s.gen == 0 || s.hi <= u0 || s.lo >= u1) continue;
+    if (u0 <= s.lo && u1 >= s.hi) {
+      s = {};
+      g_completed_count.fetch_sub(1, std::memory_order_relaxed);
+    } else if (u0 <= s.lo) {
+      s.lo = u1;
+    } else if (u1 >= s.hi) {
+      s.hi = u0;
+    } else {
+      uint64_t right_hi = s.hi;
+      uint64_t gen = s.gen;
+      s.hi = u0;
+      int idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
+      if (idx == i) idx = static_cast<int>(g_completed_next++ % kCompletedRemote);
+      CompletedRemote& right = g_completed[idx];
+      if (right.gen == 0) g_completed_count.fetch_add(1, std::memory_order_relaxed);
+      right = {u1, right_hi, gen};
+    }
+  }
+}
+
+bool retry_completed_remote(uint64_t fault_addr) {
+  if (g_completed_count.load(std::memory_order_relaxed) == 0) return false;
+  uint64_t best_gen = 0;
+  {
+    CompletedGuard cg;
+    for (int i = 0; i < kCompletedRemote; ++i) {
+      const CompletedRemote& s = g_completed[i];
+      if (s.gen > best_gen && fault_addr >= s.lo && fault_addr < s.hi) best_gen = s.gen;
+    }
+  }
+  if (best_gen == 0) return false;
+  static thread_local uint64_t tls_retry_page = 0;
+  static thread_local uint64_t tls_retry_gen = 0;
+  uint64_t page = fault_addr & ~(vm::kPage - 1);
+  if (tls_retry_page == page && tls_retry_gen == best_gen) return false;
+  tls_retry_page = page;
+  tls_retry_gen = best_gen;
+  return true;
+}
+
+// Async-signal-safe bounded wait for a peer thread realizing or trimming a pending remote slot.
+bool wait_remote_slot(const RemoteMap& rm) {
+  struct timespec ts {
+    0, 100000  // 100 us
+  };
+  for (int spin = 0; spin < 2000; ++spin) {
+    if (rm.state.load(std::memory_order_acquire) != 2) return true;
+    nanosleep(&ts, nullptr);
+  }
+  return rm.state.load(std::memory_order_acquire) != 2;
+}
 
 inline void erase_slot_locked(int i) {
   if (i < 0 || i >= g_local_used) return;
@@ -265,11 +352,11 @@ void reclaim_dead_remote() {
   for (int i = 0; i < kRemoteMaps; ++i) {
     RemoteMap& rm = g->remote[i];
     if (rm.state.load(std::memory_order_acquire) != 1) continue;
-    int target = rm.target_task;
+    int target = rm.target_task.load(std::memory_order_relaxed);
     if (ipc::pid_of_task(target) >= 0) continue;
     uint32_t exp = 1;
     if (rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
-      if (rm.target_task == target) {
+      if (rm.target_task.load(std::memory_order_relaxed) == target) {
         int32_t eid = rm.entry_id;
         rm.state.store(0, std::memory_order_release);
         if (eid > 0 && eid < kEntries)
@@ -279,6 +366,53 @@ void reclaim_dead_remote() {
       }
     }
   }
+}
+
+bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
+                        bool use_private) {
+  char p[path::kMax + 64];
+  file_of(eid, p, sizeof p);
+  int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
+  if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
+                 (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
+                 static_cast<off_t>(offset));
+  close(fd);
+  if (r == MAP_FAILED) return false;
+  vm::mark(addr, len, true);
+  return true;
+}
+
+// Publishes a new pending slot for the right surviving half of a split remote mapping, retaining
+// +1 reference on eid under g->lock (caller holds state == 2 on the original slot so eid is live).
+bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t addr, uint64_t len,
+                          uint64_t offset, bool copy, bool imm) {
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) reclaim_dead_remote();
+    shm::Hold h(g->lock);
+    int start_idx = g->remote_hint % kRemoteMaps;
+    if (start_idx < 0) start_idx = 0;
+    for (int j = 0; j < kRemoteMaps; ++j) {
+      int cand = (start_idx + j) % kRemoteMaps;
+      if (g->remote[cand].state.load(std::memory_order_acquire) != 0) continue;
+      g->remote_hint = (cand + 1) % kRemoteMaps;
+      __atomic_add_fetch(&g->entries[eid].ports, 1, __ATOMIC_ACQ_REL);
+      RemoteMap& nrm = g->remote[cand];
+      nrm.state.store(3, std::memory_order_relaxed);
+      nrm.target_task.store(target_task, std::memory_order_relaxed);
+      nrm.entry_id = eid;
+      nrm.prot = prot;
+      nrm.addr.store(addr, std::memory_order_relaxed);
+      nrm.len.store(len, std::memory_order_relaxed);
+      nrm.offset = offset;
+      nrm.copy = copy;
+      nrm.immutable = imm;
+      nrm.state.store(1, std::memory_order_release);
+      return true;
+    }
+  }
+  return false;
 }
 
 int new_backing(uint64_t len, int* index, bool immutable) {
@@ -713,28 +847,85 @@ bool prepare_write(uint64_t addr, uint64_t len) {
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
-  if (g && addr < kRemoteHi && addr + len > kRemoteLo) {
+  uint64_t u0 = addr, u1 = addr + len;
+  if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
+    int waited_slot = -1;
     for (int i = 0; i < kRemoteMaps; ++i) {
       RemoteMap& rm = g->remote[i];
-      if (rm.state.load(std::memory_order_acquire) != 1) continue;
-      if (rm.target_task != self_task) continue;
-      if (rm.addr + rm.len <= addr || rm.addr >= addr + len) continue;
+      uint32_t st = rm.state.load(std::memory_order_acquire);
+      if (st != 1 && st != 2) continue;
+      if (rm.target_task.load(std::memory_order_relaxed) != self_task) continue;
+      if (st == 2) {
+        if (wait_remote_slot(rm) && waited_slot != i) {
+          waited_slot = i;
+          --i;
+        }
+        continue;
+      }
+      uint64_t m0 = rm.addr.load(std::memory_order_relaxed);
+      uint64_t m1 = m0 + rm.len.load(std::memory_order_relaxed);
+      if (m1 <= u0 || m0 >= u1) continue;
       uint32_t exp = 1;
-      if (rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
-        int32_t eid = rm.entry_id;
+      if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+        if (exp == 2 && wait_remote_slot(rm) && waited_slot != i) {
+          waited_slot = i;
+          --i;
+        }
+        continue;
+      }
+      m0 = rm.addr.load(std::memory_order_relaxed);
+      m1 = m0 + rm.len.load(std::memory_order_relaxed);
+      if (rm.target_task.load(std::memory_order_relaxed) != self_task || m1 <= u0 || m0 >= u1) {
+        rm.state.store(1, std::memory_order_release);
+        continue;
+      }
+      int32_t eid = rm.entry_id;
+      uint64_t offset = rm.offset;
+      int32_t prot = rm.prot;
+      bool copy = rm.copy;
+      bool imm = rm.immutable;
+      if (u0 <= m0 && u1 >= m1) {
+        // Unmap covers the entire pending range.
         rm.state.store(0, std::memory_order_release);
         port_gone(static_cast<uint64_t>(eid));
+      } else if (u0 <= m0) {
+        // Prefix unmap: trim leading pages and advance backing offset.
+        rm.addr.store(u1, std::memory_order_relaxed);
+        rm.len.store(m1 - u1, std::memory_order_relaxed);
+        rm.offset = offset + (u1 - m0);
+        rm.state.store(1, std::memory_order_release);
+      } else if (u1 >= m1) {
+        // Suffix unmap: shrink length, keeping leading offset unchanged.
+        rm.len.store(u0 - m0, std::memory_order_relaxed);
+        rm.state.store(1, std::memory_order_release);
+      } else {
+        // Interior hole: split into [m0, u0) and [u1, m1) preserving both backing offsets.
+        // If the pending table is full, realize [m0, m1) now so the caller's subsequent
+        // PROT_NONE/MAP_FIXED overwrite leaves both surviving halves mapped at exact offsets.
+        if (publish_split_remote(self_task, eid, prot, u1, m1 - u1, offset + (u1 - m0), copy, imm)) {
+          rm.len.store(u0 - m0, std::memory_order_relaxed);
+          rm.state.store(1, std::memory_order_release);
+        } else {
+          if (realize_remote_map(eid, m0, m1 - m0, offset, prot, copy || imm))
+            record_completed_remote(m0, m1);
+          rm.state.store(0, std::memory_order_release);
+          port_gone(static_cast<uint64_t>(eid));
+        }
       }
     }
+    invalidate_completed_remote(u0, u1);
   }
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
   LocalGuard lg;
-  remove_overlap_locked(addr, addr + len);
+  remove_overlap_locked(u0, u1);
 }
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
-  if (!len || g_local_count.load(std::memory_order_relaxed) == 0) return;
+  if (!len) return;
+  if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
+    invalidate_completed_remote(addr, addr + len);
+  if (g_local_count.load(std::memory_order_relaxed) == 0) return;
   uint64_t lo = addr, hi = addr + len;
   LocalGuard lg;
   if ((new_prot & PROT_WRITE) || !(new_prot & PROT_READ)) {
@@ -777,17 +968,27 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 }
 
 void reset_local() {
-  // Called during exec (single-threaded after fork): clear the spinlock directly in case
-  // another parent thread held it at the moment of fork(), matching vm::reset().
+  // Called during exec (single-threaded after fork): clear the spinlocks directly in case
+  // another parent thread held them at the moment of fork(), matching vm::reset().
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
+  g_completed_lock.clear(std::memory_order_relaxed);
+  memset(g_completed, 0, sizeof g_completed);
+  g_completed_next = 0;
+  g_completed_gen = 0;
+  g_completed_count.store(0, std::memory_order_relaxed);
 }
 
 void reset_lock_after_fork() {
   g_local_lock.clear(std::memory_order_relaxed);
+  g_completed_lock.clear(std::memory_order_relaxed);
+  memset(g_completed, 0, sizeof g_completed);
+  g_completed_next = 0;
+  g_completed_gen = 0;
+  g_completed_count.store(0, std::memory_order_relaxed);
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
@@ -1170,12 +1371,17 @@ void task_gone(int task) {
   if (!g || task < 0) return;
   for (int i = 0; i < kRemoteMaps; ++i) {
     RemoteMap& rm = g->remote[i];
-    if (rm.state.load(std::memory_order_acquire) != 1 || rm.target_task != task) continue;
+    if (rm.state.load(std::memory_order_acquire) != 1 ||
+        rm.target_task.load(std::memory_order_relaxed) != task) continue;
     uint32_t exp = 1;
     if (rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
-      int32_t eid = rm.entry_id;
-      rm.state.store(0, std::memory_order_release);
-      port_gone(static_cast<uint64_t>(eid));
+      if (rm.target_task.load(std::memory_order_relaxed) == task) {
+        int32_t eid = rm.entry_id;
+        rm.state.store(0, std::memory_order_release);
+        port_gone(static_cast<uint64_t>(eid));
+      } else {
+        rm.state.store(1, std::memory_order_release);
+      }
     }
   }
 }
@@ -1231,11 +1437,11 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     g->remote_cursor = cur + len;
     RemoteMap& rm = g->remote[slot];
     rm.state.store(3, std::memory_order_relaxed);
-    rm.target_task = target_task;
+    rm.target_task.store(target_task, std::memory_order_relaxed);
     rm.entry_id = static_cast<int32_t>(index);
     rm.prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
-    rm.addr = addr;
-    rm.len = len;
+    rm.addr.store(addr, std::memory_order_relaxed);
+    rm.len.store(len, std::memory_order_relaxed);
     rm.offset = offset;
     rm.copy = copy;
     rm.immutable = imm;
@@ -1295,52 +1501,57 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
 bool on_remote_fault(uint64_t fault_addr) {
   if (!g || fault_addr < kRemoteLo || fault_addr >= kRemoteHi) return false;
   int self_task = ipc::current_task();
-  for (int i = 0; i < kRemoteMaps; ++i) {
-    RemoteMap& rm = g->remote[i];
-    uint32_t st = rm.state.load(std::memory_order_acquire);
-    if (st != 1 && st != 2) continue;
-    if (rm.target_task != self_task) continue;
-    if (fault_addr < rm.addr || fault_addr >= rm.addr + rm.len) continue;
-    if (st == 2) {
-      // Another thread in this task is realizing this mapping: wait until it finishes and retry.
-      while (rm.state.load(std::memory_order_acquire) == 2) {}
-      return true;
-    }
-    uint32_t exp = 1;
-    if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
-      if (exp == 2) {
-        while (rm.state.load(std::memory_order_acquire) == 2) {}
-        return true;
+  for (int pass = 0; pass < 2; ++pass) {
+    bool waited = false;
+    for (int i = 0; i < kRemoteMaps; ++i) {
+      RemoteMap& rm = g->remote[i];
+      uint32_t st = rm.state.load(std::memory_order_acquire);
+      if (st != 1 && st != 2) continue;
+      if (rm.target_task.load(std::memory_order_relaxed) != self_task) continue;
+      if (st == 2) {
+        // Another thread in this task is realizing or trimming this mapping.
+        if (!wait_remote_slot(rm)) return false;
+        waited = true;
+        break;
       }
-      continue;
-    }
-    int32_t eid = rm.entry_id;
-    uint64_t addr = rm.addr;
-    uint64_t len = rm.len;
-    uint64_t offset = rm.offset;
-    int prot = rm.prot;
-    bool use_private = rm.copy || rm.immutable;
-    char p[path::kMax + 64];
-    file_of(eid, p, sizeof p);
-    int fd = open(p, use_private ? (O_RDONLY | O_CLOEXEC) : (O_RDWR | O_CLOEXEC));
-    if (fd < 0 && !use_private) fd = open(p, O_RDONLY | O_CLOEXEC);
-    bool ok = false;
-    if (fd >= 0) {
-      void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
-                     (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
-                     static_cast<off_t>(offset));
-      close(fd);
-      if (r != MAP_FAILED) {
-        vm::mark(addr, len, true);
-        ok = true;
+      uint64_t m0 = rm.addr.load(std::memory_order_relaxed);
+      uint64_t m1 = m0 + rm.len.load(std::memory_order_relaxed);
+      if (fault_addr < m0 || fault_addr >= m1) continue;
+      uint32_t exp = 1;
+      if (!rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+        if (exp == 2) {
+          if (!wait_remote_slot(rm)) return false;
+          waited = true;
+          break;
+        }
+        continue;
       }
+      // Re-verify ownership and range after winning state == 2 (slot may have been trimmed
+      // or reused between our initial load and the CAS).
+      m0 = rm.addr.load(std::memory_order_relaxed);
+      m1 = m0 + rm.len.load(std::memory_order_relaxed);
+      if (rm.target_task.load(std::memory_order_relaxed) != self_task || fault_addr < m0 || fault_addr >= m1) {
+        rm.state.store(1, std::memory_order_release);
+        continue;
+      }
+      int32_t eid = rm.entry_id;
+      uint64_t len = m1 - m0;
+      uint64_t offset = rm.offset;
+      int prot = rm.prot;
+      bool use_private = rm.copy || rm.immutable;
+      bool ok = realize_remote_map(eid, m0, len, offset, prot, use_private);
+      if (ok) record_completed_remote(m0, m1);
+      // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
+      rm.state.store(0, std::memory_order_release);
+      port_gone(static_cast<uint64_t>(eid));
+      return ok;
     }
-    // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
-    rm.state.store(0, std::memory_order_release);
-    port_gone(static_cast<uint64_t>(eid));
-    return ok;
+    if (!waited) break;
   }
-  return false;
+  // A peer thread may have finished realizing the mapping and cleared its pending slot before
+  // we entered this handler. Allow a single retry for that completed mapping generation; a second
+  // fault on the same page and generation is a genuine protection fault and returns false.
+  return retry_completed_remote(fault_addr);
 }
 
 }  // namespace idroid::memobj
