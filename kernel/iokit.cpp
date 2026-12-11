@@ -763,6 +763,57 @@ void add_vibrator() {
   logf("iokit: published vibrator IOService (backed by Linux EV_FF)");
 }
 
+void sync_display_timing() {
+  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  auto find_mut = [](Value& dict, const char* key) -> Value* {
+    if (dict.t != Value::kDict) return nullptr;
+    for (auto& kv : dict.dict)
+      if (kv.first == key) return &kv.second;
+    return nullptr;
+  };
+  const uint32_t w = kPanelWidth;
+  const uint32_t h = kPanelHeight;
+  const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
+  const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
+  for (auto& n : g_nodes) {
+    if (n.cls != "IOMobileFramebufferShim") continue;
+    Value* timings = find_mut(n.props, "TimingElements");
+    if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
+    Value& elem = timings->arr[0];
+    if (g_panel_width && g_panel_height) {
+      if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
+        hw_set_prop(*ha, "Active", hw_num(w, 32));
+        hw_set_prop(*ha, "Total", hw_num(w + 80, 32));
+      }
+      if (Value* va = find_mut(elem, "VerticalAttributes")) {
+        hw_set_prop(*va, "Active", hw_num(h, 32));
+        hw_set_prop(*va, "Total", hw_num(h + 60, 32));
+      }
+      hw_set_prop(n.props, "IOFBTransform", hw_num(w > h ? 0 : 3, 32));
+      if (Value* da = find_mut(n.props, "DisplayAttributes")) {
+        if (Value* pa = find_mut(*da, "ProductAttributes")) {
+          uint32_t w_cm = std::max(1u, static_cast<uint32_t>((uint64_t)w * 254 / (ppi * 100)));
+          uint32_t h_cm = std::max(1u, static_cast<uint32_t>((uint64_t)h * 254 / (ppi * 100)));
+          hw_set_prop(*pa, "MaxHorizontalImageSize", hw_num(w_cm, 32));
+          hw_set_prop(*pa, "MaxVerticalImageSize", hw_num(h_cm, 32));
+        }
+      }
+    }
+    if (hz) {
+      uint64_t rate16 = static_cast<uint64_t>(hz) << 16;
+      if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
+        hw_set_prop(*ha, "SyncRate", hw_num(rate16, 32));
+        hw_set_prop(*ha, "PreciseSyncRate", hw_num(rate16, 32));
+      }
+      if (Value* va = find_mut(elem, "VerticalAttributes")) {
+        hw_set_prop(*va, "SyncRate", hw_num(rate16, 32));
+        hw_set_prop(*va, "PreciseSyncRate", hw_num(rate16, 32));
+      }
+      hw_set_prop(n.props, "IOMFBDisplayRefresh", hw_num(hz, 32));
+    }
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -785,6 +836,7 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
+  sync_display_timing();
   add_accelerator();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
@@ -1438,7 +1490,13 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
-struct { bool down, moved; int source; float start_x, start_y, last_x, last_y; } g_trackpad{};
+struct {
+  bool down[2];
+  bool moved, two_finger, dragging;
+  int source;
+  float start_x, start_y, last_x[2], last_y[2];
+  uint64_t last_tap_ns;
+} g_trackpad{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -2065,45 +2123,88 @@ void input_from_host(const hostlink::Input& in) {
       } else if (f.source != in.source) return;
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      // Desktop pointer mode (no touchscreen digitizer): translate finger 0 into a relative
-      // trackpad with tap-to-click.
+      // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
+      // tap-and-drag, two-finger right-click, and two-finger scroll.
       if (in.kind == hostlink::Input::kDisconnected) {
-        if (g_trackpad.down && g_trackpad.source == in.source) g_trackpad.down = false;
+        if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
+          if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+          g_trackpad.down[0] = g_trackpad.down[1] = g_trackpad.dragging = false;
+        }
         return;
       }
-      if (in.a != 0) return;
+      if (in.a > 1) return;
+      const uint32_t fi = in.a;
       const float cx = in.x < 0 ? 0 : in.x > 1 ? 1 : in.x;
       const float cy = in.y < 0 ? 0 : in.y > 1 ? 1 : in.y;
-      if (in.b == 0) {
-        g_trackpad = {true, false, in.source, cx, cy, cx, cy};
-      } else if (!g_trackpad.down || g_trackpad.source != in.source) {
-        return;
-      } else if (in.b == 1) {
-        const double raw_dx = static_cast<double>(cx - g_trackpad.last_x) * kPanelWidth;
-        const double raw_dy = static_cast<double>(cy - g_trackpad.last_y) * kPanelHeight;
-        double dx = raw_dx * 0.85, dy = raw_dy * 0.85;
-        if (g_touch_rotate == 90) {
-          dx = -raw_dy * 0.85;
-          dy = raw_dx * 0.85;
-        } else if (g_touch_rotate == 180) {
-          dx = -raw_dx * 0.85;
-          dy = -raw_dy * 0.85;
-        } else if (g_touch_rotate == 270) {
-          dx = raw_dy * 0.85;
-          dy = -raw_dx * 0.85;
+      auto rotate_delta = [](double raw_dx, double raw_dy, double* out_dx, double* out_dy) {
+        if (g_touch_rotate == 90) { *out_dx = -raw_dy; *out_dy = raw_dx; }
+        else if (g_touch_rotate == 180) { *out_dx = -raw_dx; *out_dy = -raw_dy; }
+        else if (g_touch_rotate == 270) { *out_dx = raw_dy; *out_dy = -raw_dx; }
+        else { *out_dx = raw_dx; *out_dy = raw_dy; }
+      };
+      if (in.b == 0) {  // finger down
+        if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
+          uint64_t now_ns = in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0);
+          bool drag = (fi == 0 && g_trackpad.last_tap_ns && now_ns > g_trackpad.last_tap_ns &&
+                       now_ns - g_trackpad.last_tap_ns < 300'000'000ULL);
+          g_trackpad.source = in.source;
+          g_trackpad.moved = false;
+          g_trackpad.two_finger = false;
+          g_trackpad.dragging = drag;
+          g_trackpad.start_x = cx;
+          g_trackpad.start_y = cy;
+          if (drag) pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+        } else if (g_trackpad.source != in.source) {
+          return;
+        } else {
+          if (g_trackpad.dragging) {
+            pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+            g_trackpad.dragging = false;
+          }
+          g_trackpad.two_finger = true;
         }
-        const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
-        const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-        if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
-        g_trackpad.last_x = cx;
-        g_trackpad.last_y = cy;
-        if (dx != 0.0 || dy != 0.0) pointer_from_host(*p, dx, dy, 0, in.time_ns);
-      } else {
-        const bool tap = (in.b == 2 && !g_trackpad.moved);
-        g_trackpad.down = false;
-        if (tap) {
-          pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
-          pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+        g_trackpad.down[fi] = true;
+        g_trackpad.last_x[fi] = cx;
+        g_trackpad.last_y[fi] = cy;
+      } else if (!g_trackpad.down[fi] || g_trackpad.source != in.source) {
+        return;
+      } else if (in.b == 1) {  // finger move
+        const double raw_dx = static_cast<double>(cx - g_trackpad.last_x[fi]) * kPanelWidth;
+        const double raw_dy = static_cast<double>(cy - g_trackpad.last_y[fi]) * kPanelHeight;
+        g_trackpad.last_x[fi] = cx;
+        g_trackpad.last_y[fi] = cy;
+        double dx = 0.0, dy = 0.0;
+        rotate_delta(raw_dx, raw_dy, &dx, &dy);
+        if (fi == 0) {
+          const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
+          const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
+          if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
+        }
+        if (g_trackpad.two_finger) {
+          if (fi == 0 && std::abs(dy) > 0.5) {
+            g_trackpad.moved = true;
+            wheel_from_host(*p, static_cast<float>(dy * 0.12));
+          }
+        } else if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
+          pointer_from_host(*p, dx * 0.85, dy * 0.85, g_trackpad.dragging ? 1 : 0, in.time_ns);
+        }
+      } else {  // finger up / cancel
+        g_trackpad.down[fi] = false;
+        if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
+          const bool tap = (in.b == 2 && !g_trackpad.moved);
+          if (g_trackpad.dragging) {
+            pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+            g_trackpad.dragging = false;
+            g_trackpad.last_tap_ns = 0;
+          } else if (tap) {
+            const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
+            pointer_from_host(*p, 0.0, 0.0, btn, in.time_ns);
+            pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : (in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0));
+          } else {
+            g_trackpad.last_tap_ns = 0;
+          }
+          g_trackpad.two_finger = false;
         }
       }
     }
@@ -2115,7 +2216,9 @@ void input_from_host(const hostlink::Input& in) {
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) key_from_host(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kWheel) {
-    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) wheel_from_host(*d, in.y);
+    HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    if (!d) d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+    if (d) wheel_from_host(*d, in.y);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
