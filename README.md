@@ -19,7 +19,7 @@
 ## What Works vs. What Is Still Missing
 
 ### Verified today
-- **Upstream contributions:** Generic kernel fixes discovered here are submitted back upstream cleanly (e.g., [tiann/iDroid#495](https://github.com/tiann/iDroid/pull/495), merged: fixing `EPERM` from Linux `user.*` xattrs on sockets/FIFOs/symlinks in `set_owner` and `set_guest_flags`).
+- **Upstream contributions:** Generic kernel fixes discovered here are submitted back upstream.
 - **macOS 27.2.1 userspace (App Mode & KMS Mode):**
   - Full `/sbin/launchd` boot with `System Integrity Protection is engaged.`, SSV `EROFS`/`EXDEV` enforcement and read-only (`0444`/`0555`) System backing files.
   - Native Metal-on-Vulkan `WindowServer` rendering (`60–67 FPS` in App Mode on stock Adreno 830 Vulkan; zero-copy linear PRIME in KMS Mode), LoginWindow authentication (`darwin` / `darwin`), Finder, Liquid Glass Dock with real `.app` icons, top MenuBar, Golden Gate wallpaper, and real Darwin↔Linux `termios` PTY translation (`TIOCGETA`/`TIOCSETA`/`W`/`F`) for interactive shells.
