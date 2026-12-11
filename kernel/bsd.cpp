@@ -15,6 +15,7 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -410,6 +411,137 @@ Sys do_fcntl(const uint64_t* a) {
       ILOG(kMissing, "fcntl cmd %d", cmd);
       return Sys::fail(d::EINVAL_);
   }
+}
+
+// Translate between Linux struct termios and Darwin 64-bit struct termios (72 bytes:
+// four uint64_t flag words, uint8_t c_cc[20], 4-byte pad, two uint64_t baud rates).
+struct DarwinTermios {
+  uint64_t iflag;
+  uint64_t oflag;
+  uint64_t cflag;
+  uint64_t lflag;
+  uint8_t cc[20];
+  uint8_t pad[4];
+  uint64_t ispeed;
+  uint64_t ospeed;
+};
+static_assert(sizeof(DarwinTermios) == 72);
+
+struct FlagMap { uint64_t darwin; tcflag_t linux_f; };
+constexpr FlagMap kTermIflags[] = {
+  {0x00000001u, IGNBRK},  {0x00000002u, BRKINT},  {0x00000004u, IGNPAR},
+  {0x00000008u, PARMRK},  {0x00000010u, INPCK},   {0x00000020u, ISTRIP},
+  {0x00000040u, INLCR},   {0x00000080u, IGNCR},   {0x00000100u, ICRNL},
+  {0x00000200u, IXON},    {0x00000400u, IXOFF},   {0x00000800u, IXANY},
+  {0x00002000u, IMAXBEL}, {0x00004000u, IUTF8},
+};
+constexpr FlagMap kTermOflags[] = {
+  {0x00000001u, OPOST},  {0x00000002u, ONLCR},  {0x00000004u, XTABS},
+  {0x00000020u, ONOCR},  {0x00000040u, ONLRET},
+};
+constexpr FlagMap kTermCflags[] = {
+  {0x00000400u, CSTOPB}, {0x00000800u, CREAD},  {0x00001000u, PARENB},
+  {0x00002000u, PARODD}, {0x00004000u, HUPCL},  {0x00008000u, CLOCAL},
+  {0x00030000u, CRTSCTS},
+};
+constexpr FlagMap kTermLflags[] = {
+  {0x00000001u, ECHOKE}, {0x00000002u, ECHOE},  {0x00000004u, ECHOK},
+  {0x00000008u, ECHO},   {0x00000010u, ECHONL}, {0x00000020u, ECHOPRT},
+  {0x00000040u, ECHOCTL},{0x00000080u, ISIG},   {0x00000100u, ICANON},
+  {0x00000400u, IEXTEN}, {0x00000800u, EXTPROC},{0x00400000u, TOSTOP},
+  {0x00800000u, FLUSHO}, {0x20000000u, PENDIN}, {0x80000000u, NOFLSH},
+};
+struct CcMap { uint8_t darwin_idx; uint8_t linux_idx; bool raw; };
+constexpr CcMap kTermCc[] = {
+  {0, VEOF, false},     {1, VEOL, false},     {2, VEOL2, false},
+  {3, VERASE, false},   {4, VWERASE, false},  {5, VKILL, false},
+  {6, VREPRINT, false}, {8, VINTR, false},    {9, VQUIT, false},
+  {10, VSUSP, false},   {12, VSTART, false},  {13, VSTOP, false},
+  {14, VLNEXT, false},  {15, VDISCARD, false},{16, VMIN, true},
+  {17, VTIME, true},
+};
+struct BaudMap { speed_t linux_b; uint64_t rate; };
+constexpr BaudMap kTermBauds[] = {
+  {B0, 0}, {B50, 50}, {B75, 75}, {B110, 110}, {B134, 134}, {B150, 150}, {B200, 200},
+  {B300, 300}, {B600, 600}, {B1200, 1200}, {B1800, 1800}, {B2400, 2400}, {B4800, 4800},
+  {B9600, 9600}, {B19200, 19200}, {B38400, 38400}, {B57600, 57600}, {B115200, 115200},
+  {B230400, 230400},
+};
+
+uint64_t baud_to_darwin(speed_t b) {
+  for (const auto& m : kTermBauds) if (m.linux_b == b) return m.rate;
+  return 38400;
+}
+
+speed_t baud_to_linux(uint64_t rate) {
+  for (const auto& m : kTermBauds) if (m.rate == rate) return m.linux_b;
+  return B38400;
+}
+
+void termios_to_darwin(const struct termios& lt, DarwinTermios* dt) {
+  *dt = {};
+  for (const auto& m : kTermIflags) if (lt.c_iflag & m.linux_f) dt->iflag |= m.darwin;
+  for (const auto& m : kTermOflags) if ((lt.c_oflag & m.linux_f) == m.linux_f) dt->oflag |= m.darwin;
+  switch (lt.c_cflag & CSIZE) {
+    case CS5: dt->cflag |= 0x000u; break;
+    case CS6: dt->cflag |= 0x100u; break;
+    case CS7: dt->cflag |= 0x200u; break;
+    default:  dt->cflag |= 0x300u; break;
+  }
+  for (const auto& m : kTermCflags) if (lt.c_cflag & m.linux_f) dt->cflag |= m.darwin;
+  for (const auto& m : kTermLflags) if (lt.c_lflag & m.linux_f) dt->lflag |= m.darwin;
+  memset(dt->cc, 0xff, sizeof dt->cc);  // Darwin _POSIX_VDISABLE
+  for (const auto& m : kTermCc) {
+    uint8_t v = lt.c_cc[m.linux_idx];
+    dt->cc[m.darwin_idx] = (!m.raw && v == 0) ? 0xffu : v;
+  }
+  dt->ispeed = baud_to_darwin(cfgetispeed(&lt));
+  dt->ospeed = baud_to_darwin(cfgetospeed(&lt));
+}
+
+void termios_to_linux(const DarwinTermios& dt, struct termios* lt) {
+  tcflag_t imask = 0, omask = 0, cmask = CSIZE, lmask = 0;
+  for (const auto& m : kTermIflags) imask |= m.linux_f;
+  for (const auto& m : kTermOflags) omask |= m.linux_f;
+  for (const auto& m : kTermCflags) cmask |= m.linux_f;
+  for (const auto& m : kTermLflags) lmask |= m.linux_f;
+  lt->c_iflag &= ~imask;
+  lt->c_oflag &= ~omask;
+  lt->c_cflag &= ~cmask;
+  lt->c_lflag &= ~lmask;
+  for (const auto& m : kTermIflags) if (dt.iflag & m.darwin) lt->c_iflag |= m.linux_f;
+  for (const auto& m : kTermOflags) if (dt.oflag & m.darwin) lt->c_oflag |= m.linux_f;
+  switch (dt.cflag & 0x300u) {
+    case 0x000u: lt->c_cflag |= CS5; break;
+    case 0x100u: lt->c_cflag |= CS6; break;
+    case 0x200u: lt->c_cflag |= CS7; break;
+    default:     lt->c_cflag |= CS8; break;
+  }
+  for (const auto& m : kTermCflags) if (dt.cflag & m.darwin) lt->c_cflag |= m.linux_f;
+  for (const auto& m : kTermLflags) if (dt.lflag & m.darwin) lt->c_lflag |= m.linux_f;
+  for (const auto& m : kTermCc) {
+    uint8_t v = dt.cc[m.darwin_idx];
+    lt->c_cc[m.linux_idx] = (!m.raw && v == 0xffu) ? 0u : v;
+  }
+  cfsetispeed(lt, baud_to_linux(dt.ispeed));
+  cfsetospeed(lt, baud_to_linux(dt.ospeed));
+}
+
+Sys do_ioctl_termios(int fd, uint32_t req, uint64_t arg) {
+  if (!arg || !vm::range_in_guest(arg, sizeof(DarwinTermios))) return Sys::fail(d::EFAULT_);
+  struct termios lt{};
+  if (tcgetattr(fd, &lt) != 0) return Sys::fail(d::err(errno));
+  if (req == 0x40487413u) {  // TIOCGETA
+    DarwinTermios dt;
+    termios_to_darwin(lt, &dt);
+    memcpy(gp<void>(arg), &dt, sizeof dt);
+    return Sys::ok();
+  }
+  DarwinTermios dt;
+  memcpy(&dt, gp<const void>(arg), sizeof dt);
+  termios_to_linux(dt, &lt);
+  int act = req == 0x80487415u ? TCSADRAIN : req == 0x80487416u ? TCSAFLUSH : TCSANOW;
+  return tcsetattr(fd, act, &lt) == 0 ? Sys::ok() : Sys::fail(d::err(errno));
 }
 
 Sys do_getdirentries64(const uint64_t* a) {
@@ -1161,29 +1293,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
       const uint32_t req = static_cast<uint32_t>(a[1]);
       const int fd = static_cast<int>(a[0]);
-      if (req == 0x40487413u) {  // TIOCGETA
-        if (!isatty(fd)) return Sys::fail(d::ENOTTY_);
-        if (a[2]) {
-          // Darwin 64-bit struct termios (72 bytes): 4x u64 flags, 20x cc, 4B pad, 2x u64 speeds.
-          uint8_t t[72] = {};
-          uint64_t f[4] = {0x302 /*ICRNL|IXON*/, 0x3 /*OPOST|ONLCR*/, 0x4b00 /*CREAD|CS8*/,
-                           0x5cb /*ECHO|ICANON|ISIG|IEXTEN*/};
-          memcpy(t, f, 32);
-          t[32 + 0] = 4;    // VEOF
-          t[32 + 3] = 0x7f; // VERASE
-          t[32 + 5] = 0x15; // VKILL
-          t[32 + 8] = 3;    // VINTR
-          t[32 + 9] = 0x1c; // VQUIT
-          t[32 + 10] = 0x1a;// VSUSP
-          t[32 + 16] = 1;   // VMIN
-          uint64_t sp[2] = {38400, 38400};
-          memcpy(t + 56, sp, 16);
-          memcpy(gp<void>(a[2]), t, sizeof t);
-        }
-        return Sys::ok();
-      }
-      if (req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)  // TIOCSETA / W / F
-        return isatty(fd) ? Sys::ok() : Sys::fail(d::ENOTTY_);
+      if (req == 0x40487413u || req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)
+        return do_ioctl_termios(fd, req, a[2]);
       if (req == 0x40087468u)  // TIOCGWINSZ
         return host(ioctl(fd, 0x5413, gp<void>(a[2])));
       if (req == 0x80087467u)  // TIOCSWINSZ
@@ -1717,8 +1828,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
       char cached[path::kMax];
       const char* known = loader::known_path(fsid[0], a[3]);
-      if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached))
-        known = cached;
+      if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached)) {
+        char hp[path::kMax];
+        struct stat st;
+        if (path::resolve(cached, false, hp) == 0 && lstat(hp, &st) == 0 &&
+            volume_dev(hp) == static_cast<int32_t>(fsid[0]) &&
+            static_cast<uint64_t>(st.st_ino) == a[3]) {
+          known = cached;
+        }
+      }
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));

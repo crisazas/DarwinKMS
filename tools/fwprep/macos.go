@@ -490,6 +490,13 @@ func copyTreeIfMissing(src, dst string) error {
 	})
 }
 
+func writePlistIfMissing(path string, v any) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	return writePlist(path, v)
+}
+
 func writeXMLPlist(path string, v any) error {
 	b, err := plist.Marshal(v, plist.XMLFormat)
 	if err != nil {
@@ -1072,11 +1079,12 @@ func prepareMacOSData(root string) error {
 		"ShadowHashData":    [][]byte{shadowBytes},
 		"accountPolicyData": [][]byte{accountPolicy},
 	}
-	if err := writePlist(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), userRec); err != nil {
+	if err := writePlistIfMissing(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), userRec); err != nil {
 		return err
 	}
 
-	// 4. First-login preferences (skip MiniBuddy / SetupAssistant, seed Dock, FeatureFlags, SW cursor).
+	// 4. First-login preferences (seeded only when absent so re-running fwprep data preserves
+	// user password, login settings, and Dock customizations), plus repeatable system flags.
 	prefsDir := filepath.Join(root, "Users/darwin/Library/Preferences")
 	lw := map[string]any{
 		"SystemVersionStampAsNumber": 453116160,
@@ -1085,10 +1093,10 @@ func prepareMacOSData(root string) error {
 		"BuildVersionStampAsString":  "26B131",
 		"MiniBuddyLaunchedForBuild":  "26B131",
 	}
-	if err := writePlist(filepath.Join(prefsDir, "loginwindow.plist"), lw); err != nil {
+	if err := writePlistIfMissing(filepath.Join(prefsDir, "loginwindow.plist"), lw); err != nil {
 		return err
 	}
-	if err := writePlist(filepath.Join(prefsDir, "com.apple.loginwindow.plist"), lw); err != nil {
+	if err := writePlistIfMissing(filepath.Join(prefsDir, "com.apple.loginwindow.plist"), lw); err != nil {
 		return err
 	}
 	sa := map[string]any{
@@ -1105,7 +1113,7 @@ func prepareMacOSData(root string) error {
 		"LastSeenCloudProductVersion": "27.2.1",
 		"RunNonInteractive":           true,
 	}
-	if err := writePlist(filepath.Join(prefsDir, "com.apple.SetupAssistant.plist"), sa); err != nil {
+	if err := writePlistIfMissing(filepath.Join(prefsDir, "com.apple.SetupAssistant.plist"), sa); err != nil {
 		return err
 	}
 
@@ -1138,7 +1146,7 @@ func prepareMacOSData(root string) error {
 		"persistent-apps":   tiles,
 		"persistent-others": []any{},
 	}
-	if err := writePlist(filepath.Join(prefsDir, "com.apple.dock.plist"), dock); err != nil {
+	if err := writePlistIfMissing(filepath.Join(prefsDir, "com.apple.dock.plist"), dock); err != nil {
 		return err
 	}
 

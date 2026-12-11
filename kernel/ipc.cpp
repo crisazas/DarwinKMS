@@ -1655,6 +1655,7 @@ void task_destroy(int t) {
   tk.owned = 0;
   kill_port(tk.task_port);
   tk.used = false;
+  memobj::task_gone(t);
 }
 
 int32_t pid_of_task(int t) {

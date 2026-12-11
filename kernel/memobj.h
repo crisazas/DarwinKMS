@@ -33,6 +33,8 @@ int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, 
                  uint64_t src, bool copy, int* cur, int* max);
 // Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
 bool on_remote_fault(uint64_t addr);
+// Releases any pending cross-task mappings owned by a dying task.
+void task_gone(int task);
 
 // mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
 // ranges map the same file; others are copied). Returns a kern_return_t.
