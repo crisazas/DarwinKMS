@@ -36,6 +36,12 @@ jobs:
             done
           fi
 
+      - name: Run OneOS host unit tests
+        run: |
+          mkdir -p build/oneos
+          cc -O2 -Wall -Wextra -Werror oneos/tests/test_drm_util.c -o build/oneos/test_drm_util
+          ./build/oneos/test_drm_util
+
       - name: Ensure Android NDK 29
         run: |
           NDK="$ANDROID_HOME/ndk/29.0.14206865"

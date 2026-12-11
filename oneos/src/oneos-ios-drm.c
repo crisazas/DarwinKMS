@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "drm_util.h"
 
 /* Android native_handle_t layout (stable ABI from cutils/native_handle.h) */
 typedef struct native_handle {
@@ -73,6 +74,24 @@ static int xioctl(int fd, unsigned long req, void *arg) {
         r = ioctl(fd, req, arg);
     } while (r == -1 && errno == EINTR);
     return r;
+}
+
+static int xioctl_warn(int fd, unsigned long req, void *arg, const char *label) {
+    int r = xioctl(fd, req, arg);
+    if (r < 0) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: %s failed (%s)\n", label, strerror(errno));
+    }
+    return r;
+}
+
+static void send_pkt_checked(int fd, const void *buf, size_t len, const char *label) {
+    if (fd < 0) return;
+    ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EPIPE && errno != ECONNRESET) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: %s send failed (%s)\n", label, strerror(errno));
+    } else if (n >= 0 && (size_t)n != len) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: %s short send (%zd/%zu)\n", label, n, len);
+    }
 }
 
 /* ==================== DRM/KMS ==================== */
@@ -125,37 +144,48 @@ typedef struct {
     int nslots;
 } kms_t;
 
-static uint32_t drm_find_prop(int fd, uint32_t obj_id, uint32_t obj_type, const char *want, uint64_t *val_out) {
+/* Look up a DRM property by name.
+ * Returns 0 on match (*prop_id_out set), -ENOENT if absent, or -errno (< 0) on ioctl/alloc failure. */
+static int drm_find_prop(int fd, uint32_t obj_id, uint32_t obj_type,
+                         const char *want, uint32_t *prop_id_out, uint64_t *val_out) {
+    if (!prop_id_out || !want) return -EINVAL;
+    *prop_id_out = 0;
     struct drm_mode_obj_get_properties op = {.obj_id = obj_id, .obj_type = obj_type};
-    if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) < 0 || !op.count_props) return 0;
+    if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) < 0) return -errno;
+    if (!op.count_props) return -ENOENT;
     uint32_t *pids = calloc(op.count_props, sizeof(uint32_t));
     uint64_t *pvals = calloc(op.count_props, sizeof(uint64_t));
     if (!pids || !pvals) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: drm_find_prop(%s) allocation failed\n", want);
         free(pids);
         free(pvals);
-        return 0;
+        return -ENOMEM;
     }
-    uint32_t found = 0;
+    int rc = -ENOENT;
     op.props_ptr = (uint64_t)(uintptr_t)pids;
     op.prop_values_ptr = (uint64_t)(uintptr_t)pvals;
-    if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) == 0) {
+    if (xioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) < 0) {
+        rc = -errno;
+    } else {
         for (uint32_t i = 0; i < op.count_props; i++) {
             struct drm_mode_get_property gp = {.prop_id = pids[i]};
             if (xioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && !strcmp(gp.name, want)) {
-                found = pids[i];
+                *prop_id_out = pids[i];
                 if (val_out) *val_out = pvals[i];
+                rc = 0;
                 break;
             }
         }
     }
     free(pids);
     free(pvals);
-    return found;
+    return rc;
 }
 
 static bool drm_plane_has_modifier(int fd, uint32_t plane_id, uint64_t want_mod) {
+    uint32_t prop_id = 0;
     uint64_t blob_id = 0;
-    if (!drm_find_prop(fd, plane_id, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", &blob_id) || !blob_id)
+    if (drm_find_prop(fd, plane_id, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", &prop_id, &blob_id) != 0 || !blob_id)
         return false;
     struct drm_mode_get_blob blob = {.blob_id = (uint32_t)blob_id};
     if (xioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) < 0 || blob.length < sizeof(struct drm_format_modifier_blob))
@@ -185,9 +215,14 @@ static bool drm_plane_has_modifier(int fd, uint32_t plane_id, uint64_t want_mod)
 /* Validate and wake a Qualcomm SDE connector left in LP1 (AOD/doze) before modeset.
  * Uses TEST_ONLY before committing ON (technique from akshaynexus/OneiOS #202, MIT). */
 static void drm_wake_qcom_lp1(int fd, uint32_t conn_id) {
+    uint32_t prop_id = 0;
     uint64_t cur_val = 0;
-    uint32_t prop_id = drm_find_prop(fd, conn_id, DRM_MODE_OBJECT_CONNECTOR, "lp", &cur_val);
-    if (!prop_id) return;
+    int prc = drm_find_prop(fd, conn_id, DRM_MODE_OBJECT_CONNECTOR, "lp", &prop_id, &cur_val);
+    if (prc != 0) {
+        if (prc != -ENOENT)
+            fprintf(stderr, "[oneos-ios-drm] WARN: querying connector 'lp' prop failed (%s)\n", strerror(-prc));
+        return;
+    }
 
     struct drm_mode_get_property gp = {.prop_id = prop_id};
     if (xioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) < 0) return;
@@ -251,9 +286,10 @@ static int kms_atomic_init(kms_t *k) {
         struct drm_mode_get_plane pl = {.plane_id = planes[i]};
         if (xioctl(k->fd, DRM_IOCTL_MODE_GETPLANE, &pl) < 0) continue;
         if (!(pl.possible_crtcs & (1u << k->crtc_idx))) continue;
+        uint32_t ptype_prop = 0;
         uint64_t ptype = 0;
-        if (!drm_find_prop(k->fd, pl.plane_id, DRM_MODE_OBJECT_PLANE, "type", &ptype)) continue;
-        if (ptype != 1 /* DRM_PLANE_TYPE_PRIMARY */) continue;
+        if (drm_find_prop(k->fd, pl.plane_id, DRM_MODE_OBJECT_PLANE, "type", &ptype_prop, &ptype) != 0) continue;
+        if (ptype != ONEOS_DRM_PLANE_TYPE_PRIMARY) continue;
         if (!best_plane || pl.crtc_id == k->crtc_id) {
             best_plane = pl.plane_id;
             if (pl.crtc_id == k->crtc_id) break;
@@ -263,20 +299,20 @@ static int kms_atomic_init(kms_t *k) {
     if (!best_plane) return -1;
 
     k->plane_id = best_plane;
-    k->prop_conn_crtc_id = drm_find_prop(k->fd, k->conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", NULL);
-    k->prop_crtc_active  = drm_find_prop(k->fd, k->crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", NULL);
-    k->prop_crtc_mode_id = drm_find_prop(k->fd, k->crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID", NULL);
-    k->prop_plane_fb_id  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID", NULL);
-    k->prop_plane_crtc_id = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID", NULL);
-    k->prop_plane_src_x  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X", NULL);
-    k->prop_plane_src_y  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y", NULL);
-    k->prop_plane_src_w  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W", NULL);
-    k->prop_plane_src_h  = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H", NULL);
-    k->prop_plane_crtc_x = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X", NULL);
-    k->prop_plane_crtc_y = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y", NULL);
-    k->prop_plane_crtc_w = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W", NULL);
-    k->prop_plane_crtc_h = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H", NULL);
-    k->prop_plane_in_fence_fd = drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD", NULL);
+    (void)drm_find_prop(k->fd, k->conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", &k->prop_conn_crtc_id, NULL);
+    (void)drm_find_prop(k->fd, k->crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", &k->prop_crtc_active, NULL);
+    (void)drm_find_prop(k->fd, k->crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID", &k->prop_crtc_mode_id, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID", &k->prop_plane_fb_id, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID", &k->prop_plane_crtc_id, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X", &k->prop_plane_src_x, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y", &k->prop_plane_src_y, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W", &k->prop_plane_src_w, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H", &k->prop_plane_src_h, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X", &k->prop_plane_crtc_x, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y", &k->prop_plane_crtc_y, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W", &k->prop_plane_crtc_w, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H", &k->prop_plane_crtc_h, NULL);
+    (void)drm_find_prop(k->fd, k->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD", &k->prop_plane_in_fence_fd, NULL);
 
     if (!k->prop_conn_crtc_id || !k->prop_crtc_active || !k->prop_crtc_mode_id ||
         !k->prop_plane_fb_id || !k->prop_plane_crtc_id ||
@@ -285,8 +321,8 @@ static int kms_atomic_init(kms_t *k) {
         return -1;
     }
 
-    /* Check whether the primary plane advertises QCOM UBWC (5<<56 | 1) in IN_FORMATS. */
-    k->supports_ubwc_mod = drm_plane_has_modifier(k->fd, k->plane_id, ((5ULL << 56) | 1ULL));
+    /* Check whether the primary plane advertises QCOM UBWC in IN_FORMATS. */
+    k->supports_ubwc_mod = drm_plane_has_modifier(k->fd, k->plane_id, ONEOS_DRM_MOD_QCOM_COMPRESSED);
 
     /* Force a real panel timing transition (e.g. 60Hz -> 120Hz) if an alternate refresh
      * mode exists at the same resolution, so Qualcomm SDE / Samsung LTPO panels always
@@ -326,7 +362,7 @@ static int kms_atomic_init(kms_t *k) {
                         k->alt_mode.vrefresh, strerror(errno));
             }
             struct drm_mode_destroy_blob adb = {.blob_id = alt_cb.blob_id};
-            xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &adb);
+            xioctl_warn(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &adb, "DESTROYPROPBLOB(alt_mode)");
         }
     }
 
@@ -363,7 +399,7 @@ static int kms_atomic_init(kms_t *k) {
     if (xioctl(k->fd, DRM_IOCTL_MODE_ATOMIC, &req) < 0) {
         fprintf(stderr, "[oneos-ios-drm] WARN: Atomic modeset failed (%s), falling back to legacy KMS\n", strerror(errno));
         struct drm_mode_destroy_blob db = {.blob_id = k->mode_blob_id};
-        xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db);
+        xioctl_warn(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db, "DESTROYPROPBLOB(mode)");
         k->mode_blob_id = 0;
         return -1;
     }
@@ -376,10 +412,10 @@ static int kms_atomic_init(kms_t *k) {
 
 static void dumb_destroy(int fd, dumb_buf_t *b) {
     if (b->map) munmap(b->map, b->size);
-    if (b->fb_id) xioctl(fd, DRM_IOCTL_MODE_RMFB, &b->fb_id);
+    if (b->fb_id) xioctl_warn(fd, DRM_IOCTL_MODE_RMFB, &b->fb_id, "RMFB(dumb)");
     if (b->handle) {
         struct drm_mode_destroy_dumb dreq = {.handle = b->handle};
-        xioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        xioctl_warn(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq, "DESTROY_DUMB");
     }
     memset(b, 0, sizeof(*b));
 }
@@ -425,10 +461,10 @@ static int dumb_create(int fd, uint32_t w, uint32_t h, dumb_buf_t *b) {
 
 static void ahb_slots_clear(kms_t *k) {
     for (int i = 0; i < k->nslots; i++) {
-        if (k->slots[i].fb_id) xioctl(k->fd, DRM_IOCTL_MODE_RMFB, &k->slots[i].fb_id);
+        if (k->slots[i].fb_id) xioctl_warn(k->fd, DRM_IOCTL_MODE_RMFB, &k->slots[i].fb_id, "RMFB(ahb)");
         if (k->slots[i].gem_handle) {
             struct drm_gem_close gc = {.handle = k->slots[i].gem_handle};
-            xioctl(k->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+            xioctl_warn(k->fd, DRM_IOCTL_GEM_CLOSE, &gc, "GEM_CLOSE(ahb)");
         }
         if (k->slots[i].ahb) AHardwareBuffer_release(k->slots[i].ahb);
     }
@@ -609,7 +645,7 @@ static int kms_init(kms_t *k, const char *dev_path) {
 fail:
     dumb_destroy(k->fd, &k->dumb[0]);
     dumb_destroy(k->fd, &k->dumb[1]);
-    xioctl(k->fd, DRM_IOCTL_DROP_MASTER, NULL);
+    xioctl_warn(k->fd, DRM_IOCTL_DROP_MASTER, NULL, "DROP_MASTER(init fail)");
     close(k->fd);
     k->fd = -1;
     return -1;
@@ -620,7 +656,7 @@ fail:
 static int kms_flip_fb(kms_t *k, uint32_t fb_id, int in_fence_fd, bool use_event) {
     if (in_fence_fd >= 0 && !(k->atomic && k->use_in_fence)) {
         struct pollfd fp = {in_fence_fd, POLLIN, 0};
-        poll(&fp, 1, 200);
+        poll(&fp, 1, ONEOS_FENCE_WAIT_MS);
         close(in_fence_fd);
         in_fence_fd = -1;
     }
@@ -654,7 +690,7 @@ static int kms_flip_fb(kms_t *k, uint32_t fb_id, int in_fence_fd, bool use_event
 
     if (in_fence_fd >= 0) {
         struct pollfd fp = {in_fence_fd, POLLIN, 0};
-        poll(&fp, 1, 200);
+        poll(&fp, 1, ONEOS_FENCE_WAIT_MS);
         close(in_fence_fd);
     }
 
@@ -672,14 +708,28 @@ static int kms_flip_fb(kms_t *k, uint32_t fb_id, int in_fence_fd, bool use_event
     crtc.fb_id = fb_id;
     crtc.mode_valid = 1;
     crtc.mode = k->mode;
-    xioctl(k->fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+    if (xioctl(k->fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) {
+        static uint64_t last_err_ms = 0;
+        uint64_t now = now_ms();
+        if (now - last_err_ms >= ONEOS_FPS_LOG_MS) {
+            fprintf(stderr, "[oneos-ios-drm] WARN: SETCRTC fallback failed (%s)\n", strerror(errno));
+            last_err_ms = now;
+        }
+    }
 
     struct drm_clip_rect clip = {0, 0, (unsigned short)k->w, (unsigned short)k->h};
     struct drm_mode_fb_dirty_cmd dirty = {0};
     dirty.fb_id = fb_id;
     dirty.num_clips = 1;
     dirty.clips_ptr = (uint64_t)(uintptr_t)&clip;
-    xioctl(k->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+    if (xioctl(k->fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) < 0 && errno != ENOSYS) {
+        static uint64_t last_dirty_ms = 0;
+        uint64_t now = now_ms();
+        if (now - last_dirty_ms >= ONEOS_FPS_LOG_MS) {
+            fprintf(stderr, "[oneos-ios-drm] WARN: DIRTYFB fallback failed (%s)\n", strerror(errno));
+            last_dirty_ms = now;
+        }
+    }
     return 0; /* synchronous fallback completed */
 }
 
@@ -694,10 +744,10 @@ static void kms_close(kms_t *k) {
         dumb_destroy(k->fd, &k->dumb[1]);
         if (k->mode_blob_id) {
             struct drm_mode_destroy_blob db = {.blob_id = k->mode_blob_id};
-            xioctl(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db);
+            xioctl_warn(k->fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db, "DESTROYPROPBLOB(close)");
             k->mode_blob_id = 0;
         }
-        xioctl(k->fd, DRM_IOCTL_DROP_MASTER, NULL);
+        xioctl_warn(k->fd, DRM_IOCTL_DROP_MASTER, NULL, "DROP_MASTER(close)");
         close(k->fd);
         k->fd = -1;
     }
@@ -719,10 +769,10 @@ static ahb_slot_t *kms_register_ahb(kms_t *k, uint64_t id, AHardwareBuffer *ahb)
         }
         s = &k->slots[k->nslots++];
     } else {
-        if (s->fb_id) xioctl(k->fd, DRM_IOCTL_MODE_RMFB, &s->fb_id);
+        if (s->fb_id) xioctl_warn(k->fd, DRM_IOCTL_MODE_RMFB, &s->fb_id, "RMFB(replace)");
         if (s->gem_handle) {
             struct drm_gem_close gc = {.handle = s->gem_handle};
-            xioctl(k->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+            xioctl_warn(k->fd, DRM_IOCTL_GEM_CLOSE, &gc, "GEM_CLOSE(replace)");
         }
         if (s->ahb) AHardwareBuffer_release(s->ahb);
         memset(s, 0, sizeof(*s));
@@ -783,9 +833,7 @@ static bool kms_present_ahb(kms_t *k, ahb_slot_t *s) {
         const uint32_t *srow = &src[(size_t)y * s->stride];
         uint32_t *drow = &db->map[(size_t)y * dst_stride];
         for (uint32_t x = 0; x < cw; x++) {
-            uint32_t p = srow[x];
-            /* RGBA (R in low byte) -> XRGB (B in low byte) */
-            drow[x] = ((p & 0x000000FFu) << 16) | (p & 0x0000FF00u) | ((p & 0x00FF0000u) >> 16);
+            drow[x] = drm_rgba_to_xrgb(srow[x]);
         }
     }
     munmap(src, map_sz);
@@ -818,9 +866,8 @@ static int display_listen(void) {
 }
 
 static void display_send_pkt(int fd, uint32_t magic, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    if (fd < 0) return;
     struct DisplayPacket p = {magic, a, b, c, d};
-    send(fd, &p, sizeof(p), MSG_NOSIGNAL);
+    send_pkt_checked(fd, &p, sizeof(p), "display-link");
 }
 
 /* ==================== hostlink TCP client (touch + keys) ==================== */
@@ -829,51 +876,47 @@ static int hostlink_connect(const char *host, int port) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    inet_pton(AF_INET, host, &addr.sin_addr);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: invalid hostlink address '%s'\n", host);
+        close(fd);
+        return -1;
+    }
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fd);
         return -1;
     }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: hostlink O_NONBLOCK failed (%s)\n", strerror(errno));
+    }
     /* Tell ikernel not to send GPU-rendered frames over TCP ('IDNP', 1) */
-    uint32_t idnp[5] = {0x504e4449u, 1u, 0u, 0u, 0u};
-    send(fd, idnp, sizeof(idnp), MSG_NOSIGNAL);
+    uint32_t idnp[5];
+    drm_hostlink_pack_nopanel(idnp, 1u);
+    send_pkt_checked(fd, idnp, sizeof(idnp), "hostlink(IDNP)");
     fprintf(stderr, "[oneos-ios-drm] Connected hostlink %s:%d\n", host, port);
     return fd;
 }
 
 static void hostlink_send_time(int fd, uint64_t tns) {
-    if (fd < 0) return;
     uint32_t pkt[5];
-    pkt[0] = 0x4d544449u; /* 'IDTM' */
-    pkt[1] = (uint32_t)(tns & 0xFFFFFFFFu);
-    pkt[2] = (uint32_t)(tns >> 32);
-    pkt[3] = 0;
-    pkt[4] = 0;
-    send(fd, pkt, sizeof(pkt), MSG_NOSIGNAL);
+    drm_hostlink_pack_time(pkt, tns);
+    send_pkt_checked(fd, pkt, sizeof(pkt), "hostlink(IDTM)");
 }
 
 static void hostlink_send_touch(int fd, uint32_t finger, uint32_t phase, float x, float y) {
-    if (fd < 0) return;
-    if (x < 0.0f) x = 0.0f; else if (x > 1.0f) x = 1.0f;
-    if (y < 0.0f) y = 0.0f; else if (y > 1.0f) y = 1.0f;
     uint32_t pkt[5];
-    pkt[0] = 0x43544449u; /* 'IDTC' */
-    pkt[1] = finger;
-    pkt[2] = phase;
-    memcpy(&pkt[3], &x, 4);
-    memcpy(&pkt[4], &y, 4);
-    send(fd, pkt, sizeof(pkt), MSG_NOSIGNAL);
+    drm_hostlink_pack_touch(pkt, finger, phase, x, y);
+    send_pkt_checked(fd, pkt, sizeof(pkt), "hostlink(IDTC)");
 }
 
 static void hostlink_send_key(int fd, uint32_t page, uint32_t usage, uint32_t down) {
-    if (fd < 0) return;
-    uint32_t pkt[5] = {0x594b4449u /* 'IDKY' */, page, usage, down, 0};
-    send(fd, pkt, sizeof(pkt), MSG_NOSIGNAL);
+    uint32_t pkt[5];
+    drm_hostlink_pack_key(pkt, page, usage, down);
+    send_pkt_checked(fd, pkt, sizeof(pkt), "hostlink(IDKY)");
 }
 
 /* ==================== evdev input ==================== */
@@ -943,13 +986,22 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
         if (fd < 0) continue;
 
         char name[128] = {0};
-        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
+            snprintf(name, sizeof(name), "event%d", i);
+        }
         uint8_t evbits[(EV_MAX + 7) / 8] = {0};
         uint8_t keybits[(KEY_MAX + 7) / 8] = {0};
         uint8_t absbits[(ABS_MAX + 7) / 8] = {0};
-        ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits);
-        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits);
-        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits);
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) {
+            close(fd);
+            continue;
+        }
+        if (test_bit(evbits, EV_KEY) && ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) < 0) {
+            memset(keybits, 0, sizeof(keybits));
+        }
+        if (test_bit(evbits, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), absbits) < 0) {
+            memset(absbits, 0, sizeof(absbits));
+        }
 
         ev_kind_t kind = EV_NONE;
         if (test_bit(evbits, EV_ABS) && test_bit(absbits, ABS_MT_POSITION_X)) {
@@ -997,10 +1049,12 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
             e->wake_gesture = wake_ok && strcasestr(name, "sec_touchscreen") != NULL &&
                               test_bit(keybits, KEY_WAKEUP);
             struct input_absinfo ax = {0}, ay = {0};
-            ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax);
-            ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay);
-            e->min_x = ax.minimum; e->max_x = ax.maximum > ax.minimum ? ax.maximum : 1079;
-            e->min_y = ay.minimum; e->max_y = ay.maximum > ay.minimum ? ay.maximum : 2339;
+            bool ok_x = (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > ax.minimum);
+            bool ok_y = (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 && ay.maximum > ay.minimum);
+            e->min_x = ok_x ? ax.minimum : 0;
+            e->max_x = ok_x ? ax.maximum : 1079;
+            e->min_y = ok_y ? ay.minimum : 0;
+            e->max_y = ok_y ? ay.maximum : 2339;
         }
         fprintf(stderr, "[oneos-ios-drm] Input %s: '%s' kind=%d%s\n",
                 path, name, kind, e->wake_gesture ? " (wake_gesture)" : "");
@@ -1010,18 +1064,19 @@ static int open_evdevs(ev_dev_t *devs, int max_n) {
 
 static void set_oom_immune(void) {
     int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t w = write(fd, "-1000\n", 6);
-        (void)w;
-        close(fd);
+    if (fd < 0) return;
+    if (write(fd, "-1000\n", 6) != 6) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: oom_score_adj write failed (%s)\n", strerror(errno));
     }
+    close(fd);
 }
 
 static int watchdog_open(void) {
     int fd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
-        ssize_t w = write(fd, "1", 1);
-        (void)w;
+        if (write(fd, "1", 1) != 1) {
+            fprintf(stderr, "[oneos-ios-drm] WARN: initial /dev/watchdog kick failed (%s)\n", strerror(errno));
+        }
         fprintf(stderr, "[oneos-ios-drm] Hardware /dev/watchdog feeder armed (native C, O_CLOEXEC)\n");
     } else {
         fprintf(stderr, "[oneos-ios-drm] WARN: --watchdog requested but /dev/watchdog open failed (%s)\n",
@@ -1030,23 +1085,360 @@ static int watchdog_open(void) {
     return fd;
 }
 
+static void watchdog_feed(int fd) {
+    if (fd < 0) return;
+    if (write(fd, "1", 1) != 1) {
+        fprintf(stderr, "[oneos-ios-drm] WARN: /dev/watchdog kick failed (%s)\n", strerror(errno));
+    }
+}
+
 static void watchdog_close_magic(int *fd) {
     if (*fd >= 0) {
-        ssize_t w = write(*fd, "V", 1);
-        (void)w;
+        if (write(*fd, "V", 1) != 1) {
+            fprintf(stderr, "[oneos-ios-drm] WARN: /dev/watchdog magic close ('V') failed (%s)\n",
+                    strerror(errno));
+        }
         close(*fd);
         *fd = -1;
     }
 }
 
+/* ==================== Event-loop state & handlers ==================== */
+
+typedef struct {
+    kms_t kms;
+    int listen_fd;
+    int disp_fd;
+    int host_fd;
+    int wd_fd;
+    int panel_port;
+    ev_dev_t evdevs[MAX_EVDEVS];
+    int nev;
+
+    uint32_t prev_shown_seq;
+    uint32_t shown_seq;
+    uint32_t inflight_seq;
+    bool flip_pending;
+    uint64_t flip_sent_ms;
+
+    ahb_slot_t *queued_slot;
+    uint32_t queued_seq;
+    int queued_fence_fd;
+
+    uint64_t wd_last_ms;
+    uint64_t last_host_try;
+    uint64_t last_evdev_reopen;
+    bool evdev_needs_reopen;
+    bool guest_panel_on;
+    bool blank_pending;
+
+    bool vol_up;
+    bool vol_down;
+    bool chord_active;
+    uint64_t chord_start;
+
+    uint64_t frames;
+    uint64_t fps_t0;
+} bridge_state_t;
+
+static void bridge_reset_display(bridge_state_t *st) {
+    if (st->disp_fd >= 0) {
+        close(st->disp_fd);
+        st->disp_fd = -1;
+    }
+    ahb_slots_clear(&st->kms);
+    if (st->queued_fence_fd >= 0) {
+        close(st->queued_fence_fd);
+        st->queued_fence_fd = -1;
+    }
+    st->prev_shown_seq = 0;
+    st->shown_seq = 0;
+    st->inflight_seq = 0;
+    st->queued_slot = NULL;
+    st->queued_seq = 0;
+    st->flip_pending = false;
+}
+
+static void bridge_blank_panel(bridge_state_t *st) {
+    if (st->kms.dumb[0].map) memset(st->kms.dumb[0].map, 0, st->kms.dumb[0].size);
+    if (kms_flip_fb(&st->kms, st->kms.dumb[0].fb_id, -1, true) == 1) {
+        st->flip_pending = true;
+        st->flip_sent_ms = now_ms();
+        st->inflight_seq = 0;
+    }
+}
+
+/* Present slot `s` with frame sequence `seq`, taking ownership of `fence_fd`. */
+static void bridge_present_slot(bridge_state_t *st, ahb_slot_t *s, uint32_t seq, int fence_fd) {
+    if (s->zero_copy && s->fb_id) {
+        if (kms_flip_fb(&st->kms, s->fb_id, fence_fd, true) == 1) {
+            st->flip_pending = true;
+            st->flip_sent_ms = now_ms();
+            st->inflight_seq = seq;
+        } else {
+            if (st->shown_seq) display_send_pkt(st->disp_fd, kDisplayReleased, st->shown_seq, 0, 0, 0);
+            st->shown_seq = seq;
+            st->frames++;
+        }
+        return;
+    }
+    if (fence_fd >= 0) {
+        struct pollfd fp = {fence_fd, POLLIN, 0};
+        poll(&fp, 1, ONEOS_FENCE_WAIT_MS);
+        close(fence_fd);
+    }
+    if (kms_present_ahb(&st->kms, s)) {
+        if (st->shown_seq) display_send_pkt(st->disp_fd, kDisplayReleased, st->shown_seq, 0, 0, 0);
+        st->shown_seq = seq;
+        st->frames++;
+    } else {
+        /* Fallback mmap failed: release seq immediately so gpu-host never stalls. */
+        display_send_pkt(st->disp_fd, kDisplayReleased, seq, 0, 0, 0);
+    }
+}
+
+static void bridge_handle_flip_done(bridge_state_t *st) {
+    st->flip_pending = false;
+    /* Keep a 1-frame release delay so Turnip never overwrites a buffer while
+     * Qualcomm SDE CMD-mode panel DMA is still finishing scanout. */
+    if (st->prev_shown_seq) display_send_pkt(st->disp_fd, kDisplayReleased, st->prev_shown_seq, 0, 0, 0);
+    st->prev_shown_seq = st->shown_seq;
+    st->shown_seq = st->inflight_seq;
+    st->inflight_seq = 0;
+    st->frames++;
+
+    uint64_t t = now_ms();
+    if (t - st->fps_t0 >= ONEOS_FPS_LOG_MS) {
+        fprintf(stderr, "[oneos-ios-drm] %.1f fps (%llu frames, %s)\n",
+                st->frames * 1000.0 / (t - st->fps_t0), (unsigned long long)st->frames,
+                st->kms.atomic ? (st->kms.use_in_fence ? "atomic+in_fence" : "atomic+fence_wait") : "async_flip=1");
+        st->frames = 0;
+        st->fps_t0 = t;
+    }
+
+    if (!st->guest_panel_on && st->blank_pending) {
+        st->blank_pending = false;
+        bridge_blank_panel(st);
+        return;
+    }
+    if (!st->queued_slot) return;
+
+    ahb_slot_t *qs = st->queued_slot;
+    uint32_t qseq = st->queued_seq;
+    int qfence = st->queued_fence_fd;
+    st->queued_slot = NULL;
+    st->queued_seq = 0;
+    st->queued_fence_fd = -1;
+    bridge_present_slot(st, qs, qseq, qfence);
+}
+
+static void bridge_handle_display_msg(bridge_state_t *st) {
+    struct DisplayPacket p = {0};
+    struct iovec iov = {&p, sizeof(p)};
+    char cbuf[CMSG_SPACE(sizeof(int) * 4)] = {0};
+    struct msghdr msg = {0};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = recvmsg(st->disp_fd, &msg, MSG_CMSG_CLOEXEC);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+
+    int fence_fd = -1;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            memcpy(&fence_fd, CMSG_DATA(cm), sizeof(int));
+        }
+    }
+    if (n != (ssize_t)sizeof(p)) {
+        if (fence_fd >= 0) close(fence_fd);
+        fprintf(stderr, "[oneos-ios-drm] @idroid-display disconnected\n");
+        bridge_reset_display(st);
+        return;
+    }
+    if (p.magic == kDisplayBuffer) {
+        if (fence_fd >= 0) close(fence_fd);
+        uint64_t id = (uint64_t)p.a | ((uint64_t)p.b << 32);
+        struct pollfd bp = {st->disp_fd, POLLIN, 0};
+        AHardwareBuffer *ahb = NULL;
+        if (poll(&bp, 1, ONEOS_AHB_WAIT_MS) > 0 && (bp.revents & POLLIN) &&
+            AHardwareBuffer_recvHandleFromUnixSocket(st->disp_fd, &ahb) == 0 && ahb) {
+            kms_register_ahb(&st->kms, id, ahb);
+        } else {
+            fprintf(stderr, "[oneos-ios-drm] AHardwareBuffer_recvHandleFromUnixSocket timed out or failed\n");
+        }
+        return;
+    }
+    if (p.magic != kDisplayFrame) {
+        if (fence_fd >= 0) close(fence_fd);
+        return;
+    }
+
+    uint64_t id = (uint64_t)p.a | ((uint64_t)p.b << 32);
+    uint32_t seq = p.c;
+    if (!st->guest_panel_on) {
+        if (fence_fd >= 0) close(fence_fd);
+        display_send_pkt(st->disp_fd, kDisplayReleased, seq, 0, 0, 0);
+        return;
+    }
+
+    ahb_slot_t *s = NULL;
+    for (int i = 0; i < st->kms.nslots; i++) {
+        if (st->kms.slots[i].id == id) { s = &st->kms.slots[i]; break; }
+    }
+    if (!s) {
+        if (fence_fd >= 0) close(fence_fd);
+        display_send_pkt(st->disp_fd, kDisplayReleased, seq, 0, 0, 0);
+        return;
+    }
+    if (st->flip_pending) {
+        if (st->queued_seq) display_send_pkt(st->disp_fd, kDisplayReleased, st->queued_seq, 0, 0, 0);
+        if (st->queued_fence_fd >= 0) close(st->queued_fence_fd);
+        st->queued_slot = s;
+        st->queued_seq = seq;
+        st->queued_fence_fd = fence_fd;
+        return;
+    }
+    bridge_present_slot(st, s, seq, fence_fd);
+}
+
+static void bridge_handle_hostlink_rx(bridge_state_t *st) {
+    uint8_t drain[4096];
+    ssize_t r = recv(st->host_fd, drain, sizeof(drain), 0);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+        close(st->host_fd);
+        st->host_fd = -1;
+        return;
+    }
+    bool new_on = st->guest_panel_on;
+    if (r <= 0 || !drm_hostlink_scan_power(drain, (size_t)r, &new_on) || new_on == st->guest_panel_on) {
+        return;
+    }
+    st->guest_panel_on = new_on;
+    fprintf(stderr, "[oneos-ios-drm] Guest display power -> %s\n", st->guest_panel_on ? "ON" : "OFF");
+    if (st->guest_panel_on) {
+        st->blank_pending = false;
+        return;
+    }
+    /* Flip pure-black OLED framebuffer so every pixel turns off. */
+    if (st->queued_seq) {
+        display_send_pkt(st->disp_fd, kDisplayReleased, st->queued_seq, 0, 0, 0);
+        st->queued_seq = 0;
+    }
+    if (st->queued_fence_fd >= 0) { close(st->queued_fence_fd); st->queued_fence_fd = -1; }
+    st->queued_slot = NULL;
+    if (st->flip_pending) {
+        st->blank_pending = true;
+    } else {
+        bridge_blank_panel(st);
+    }
+}
+
+static void bridge_handle_key_event(bridge_state_t *st, const struct input_event *ev) {
+    if (ev->code == KEY_VOLUMEUP || ev->code == KEY_VOLUMEDOWN) {
+        bool down = (ev->value != 0);
+        if (ev->code == KEY_VOLUMEUP) st->vol_up = down;
+        else st->vol_down = down;
+
+        if (st->vol_up && st->vol_down) {
+            if (!st->chord_active) {
+                hostlink_send_key(st->host_fd, HID_PAGE_CONSUMER, HID_USAGE_VOL_UP, 0);
+                hostlink_send_key(st->host_fd, HID_PAGE_CONSUMER, HID_USAGE_VOL_DOWN, 0);
+                st->chord_active = true;
+                st->chord_start = now_ms();
+            }
+        } else if (st->chord_active) {
+            st->chord_start = 0;
+            if (!st->vol_up && !st->vol_down) st->chord_active = false;
+        } else {
+            uint32_t usage = (ev->code == KEY_VOLUMEUP) ? HID_USAGE_VOL_UP : HID_USAGE_VOL_DOWN;
+            hostlink_send_key(st->host_fd, HID_PAGE_CONSUMER, usage, down ? 1u : 0u);
+        }
+    } else if (ev->code == KEY_POWER) {
+        if (ev->value == 1 && !st->guest_panel_on) wake_samsung_tsp();
+        hostlink_send_key(st->host_fd, HID_PAGE_CONSUMER, HID_USAGE_POWER, ev->value ? 1u : 0u);
+    }
+}
+
+static void bridge_handle_touch_event(bridge_state_t *st, ev_dev_t *e, const struct input_event *ev) {
+    if (ev->type == EV_KEY && ev->code == KEY_WAKEUP && ev->value == 1) {
+        if (e->wake_gesture && !st->guest_panel_on) {
+            wake_samsung_tsp();
+            hostlink_send_key(st->host_fd, HID_PAGE_CONSUMER, HID_USAGE_POWER, 1u);
+            hostlink_send_key(st->host_fd, HID_PAGE_CONSUMER, HID_USAGE_POWER, 0u);
+            fprintf(stderr, "[oneos-ios-drm] Hardware touch KEY_WAKEUP -> guest wake\n");
+        }
+        return;
+    }
+    if (ev->type == EV_ABS) {
+        if (ev->code == ABS_MT_SLOT && ev->value >= 0 && ev->value < MAX_SLOTS) e->slot = ev->value;
+        else if (ev->code == ABS_MT_TRACKING_ID) { e->tid[e->slot] = ev->value; e->dirty[e->slot] = true; }
+        else if (ev->code == ABS_MT_POSITION_X) { e->x[e->slot] = ev->value; e->dirty[e->slot] = true; }
+        else if (ev->code == ABS_MT_POSITION_Y) { e->y[e->slot] = ev->value; e->dirty[e->slot] = true; }
+        return;
+    }
+    if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
+        hostlink_send_time(st->host_fd, now_ns());
+        for (int s = 0; s < MAX_SLOTS; s++) {
+            if (e->prev_tid[s] >= 0) {
+                float nx = drm_norm_coord(e->x[s], e->min_x, e->max_x);
+                float ny = drm_norm_coord(e->y[s], e->min_y, e->max_y);
+                hostlink_send_touch(st->host_fd, (uint32_t)s, TOUCH_PHASE_UP, nx, ny);
+            }
+            e->tid[s] = -1;
+            e->prev_tid[s] = -1;
+            e->dirty[s] = false;
+        }
+        e->slot = 0;
+        return;
+    }
+    if (ev->type != EV_SYN || ev->code != SYN_REPORT) return;
+
+    bool any = false;
+    for (int s = 0; s < MAX_SLOTS; s++) {
+        if (e->dirty[s]) { any = true; break; }
+    }
+    if (!any) return;
+
+    uint64_t ev_ns = 0;
+    if (e->mono_clock) {
+        ev_ns = (uint64_t)ev->time.tv_sec * 1000000000ULL + (uint64_t)ev->time.tv_usec * 1000ULL;
+    }
+    hostlink_send_time(st->host_fd, ev_ns ? ev_ns : now_ns());
+    for (int s = 0; s < MAX_SLOTS; s++) {
+        if (!e->dirty[s]) continue;
+        e->dirty[s] = false;
+        float nx = drm_norm_coord(e->x[s], e->min_x, e->max_x);
+        float ny = drm_norm_coord(e->y[s], e->min_y, e->max_y);
+        if (e->prev_tid[s] < 0 && e->tid[s] >= 0) {
+            hostlink_send_touch(st->host_fd, (uint32_t)s, TOUCH_PHASE_DOWN, drm_snap_edge(nx), drm_snap_edge(ny));
+        } else if (e->prev_tid[s] >= 0 && e->tid[s] < 0) {
+            hostlink_send_touch(st->host_fd, (uint32_t)s, TOUCH_PHASE_UP, nx, ny);
+        } else if (e->tid[s] >= 0) {
+            hostlink_send_touch(st->host_fd, (uint32_t)s, TOUCH_PHASE_MOVE, nx, ny);
+        }
+        e->prev_tid[s] = e->tid[s];
+    }
+}
+
+static void bridge_handle_evdev(bridge_state_t *st, ev_dev_t *e) {
+    struct input_event ev;
+    ssize_t r;
+    while ((r = read(e->fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+        if (e->kind == EV_KEYS && ev.type == EV_KEY) bridge_handle_key_event(st, &ev);
+        else if (e->kind == EV_TOUCH) bridge_handle_touch_event(st, e, &ev);
+    }
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+        st->evdev_needs_reopen = true;
+    }
+}
+
 int main(int argc, char **argv) {
-    const char *drm_dev = "/dev/dri/card0";
-    int panel_port = 27042;
-    bool use_watchdog = false;
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--drm") && i + 1 < argc) drm_dev = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) panel_port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--watchdog")) use_watchdog = true;
+    drm_cli_opts_t opts;
+    if (drm_parse_args(argc, argv, &opts) != 0) {
+        fprintf(stderr, "Usage: %s [--drm /dev/dri/card0] [--port 1..65535] [--watchdog]\n", argv[0]);
+        return 2;
     }
 
     signal(SIGINT, on_sig);
@@ -1054,450 +1446,110 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     set_oom_immune();
-    int wd_fd = use_watchdog ? watchdog_open() : -1;
-    uint64_t wd_last_ms = now_ms();
 
-    kms_t kms;
-    if (kms_init(&kms, drm_dev) < 0) { watchdog_close_magic(&wd_fd); return 1; }
+    bridge_state_t st = {0};
+    st.listen_fd = -1;
+    st.disp_fd = -1;
+    st.host_fd = -1;
+    st.wd_fd = opts.use_watchdog ? watchdog_open() : -1;
+    st.queued_fence_fd = -1;
+    st.panel_port = opts.panel_port;
+    st.guest_panel_on = true;
+    st.wd_last_ms = now_ms();
+    st.fps_t0 = st.wd_last_ms;
 
-    int listen_fd = display_listen();
-    if (listen_fd < 0) { kms_close(&kms); watchdog_close_magic(&wd_fd); return 1; }
+    if (kms_init(&st.kms, opts.drm_dev) < 0) { watchdog_close_magic(&st.wd_fd); return 1; }
+    st.listen_fd = display_listen();
+    if (st.listen_fd < 0) { kms_close(&st.kms); watchdog_close_magic(&st.wd_fd); return 1; }
     fprintf(stderr, "[oneos-ios-drm] Listening on @%s\n", IDROID_DISPLAY_LINK_NAME);
 
-    ev_dev_t evdevs[MAX_EVDEVS];
-    int nev = open_evdevs(evdevs, MAX_EVDEVS);
-
-    int disp_fd = -1;
-    int host_fd = -1;
-    uint32_t prev_shown_seq = 0;
-    uint32_t shown_seq = 0;
-    uint32_t inflight_seq = 0;
-    bool flip_pending = false;
-    uint64_t flip_sent_ms = 0;
-    ahb_slot_t *queued_slot = NULL;
-    uint32_t queued_seq = 0;
-    int queued_fence_fd = -1;
-    uint64_t last_host_try = 0;
-    uint64_t last_evdev_reopen = 0;
-    bool evdev_needs_reopen = false;
-    bool guest_panel_on = true;
-    bool blank_pending = false;
-    bool vol_up = false, vol_down = false, chord_active = false;
-    uint64_t chord_start = 0;
-    uint64_t frames = 0, fps_t0 = now_ms();
+    st.nev = open_evdevs(st.evdevs, MAX_EVDEVS);
 
     while (!g_stop) {
         uint64_t tnow = now_ms();
-        if (evdev_needs_reopen && (tnow - last_evdev_reopen >= 500)) {
-            last_evdev_reopen = tnow;
-            evdev_needs_reopen = false;
-            close_evdevs(evdevs, nev);
-            vol_up = false; vol_down = false; chord_active = false; chord_start = 0;
-            nev = open_evdevs(evdevs, MAX_EVDEVS);
-            if (nev == 0) evdev_needs_reopen = true;
-            fprintf(stderr, "[oneos-ios-drm] Re-scanned evdev input nodes (%d active)\n", nev);
+        if (st.evdev_needs_reopen && (tnow - st.last_evdev_reopen >= ONEOS_EVDEV_REOPEN_MS)) {
+            st.last_evdev_reopen = tnow;
+            st.evdev_needs_reopen = false;
+            close_evdevs(st.evdevs, st.nev);
+            st.vol_up = false; st.vol_down = false; st.chord_active = false; st.chord_start = 0;
+            st.nev = open_evdevs(st.evdevs, MAX_EVDEVS);
+            if (st.nev == 0) st.evdev_needs_reopen = true;
+            fprintf(stderr, "[oneos-ios-drm] Re-scanned evdev input nodes (%d active)\n", st.nev);
         }
-        if (wd_fd >= 0 && tnow - wd_last_ms >= 2000) {
-            ssize_t w = write(wd_fd, "1", 1);
-            (void)w;
-            wd_last_ms = tnow;
+        if (st.wd_fd >= 0 && tnow - st.wd_last_ms >= ONEOS_WATCHDOG_FEED_MS) {
+            watchdog_feed(st.wd_fd);
+            st.wd_last_ms = tnow;
         }
-        if (host_fd < 0 && tnow - last_host_try >= 500) {
-            last_host_try = tnow;
-            host_fd = hostlink_connect("127.0.0.1", panel_port);
+        if (st.host_fd < 0 && tnow - st.last_host_try >= ONEOS_HOST_RETRY_MS) {
+            st.last_host_try = tnow;
+            st.host_fd = hostlink_connect("127.0.0.1", st.panel_port);
         }
 
         struct pollfd pfds[MAX_EVDEVS + 4];
         int np = 0;
-        int idx_listen = np; pfds[np++] = (struct pollfd){listen_fd, POLLIN, 0};
+        int idx_listen = np; pfds[np++] = (struct pollfd){st.listen_fd, POLLIN, 0};
         int idx_drm = -1;
-        if (flip_pending) { idx_drm = np; pfds[np++] = (struct pollfd){kms.fd, POLLIN, 0}; }
+        if (st.flip_pending) { idx_drm = np; pfds[np++] = (struct pollfd){st.kms.fd, POLLIN, 0}; }
         int idx_disp = -1;
-        if (disp_fd >= 0) { idx_disp = np; pfds[np++] = (struct pollfd){disp_fd, POLLIN, 0}; }
+        if (st.disp_fd >= 0) { idx_disp = np; pfds[np++] = (struct pollfd){st.disp_fd, POLLIN, 0}; }
         int idx_host = -1;
-        if (host_fd >= 0) { idx_host = np; pfds[np++] = (struct pollfd){host_fd, POLLIN, 0}; }
+        if (st.host_fd >= 0) { idx_host = np; pfds[np++] = (struct pollfd){st.host_fd, POLLIN, 0}; }
         int ev_base = np;
-        for (int i = 0; i < nev; i++) pfds[np++] = (struct pollfd){evdevs[i].fd, POLLIN, 0};
+        for (int i = 0; i < st.nev; i++) pfds[np++] = (struct pollfd){st.evdevs[i].fd, POLLIN, 0};
 
-        int rc = poll(pfds, (nfds_t)np, 50);
+        int rc = poll(pfds, (nfds_t)np, ONEOS_POLL_TIMEOUT_MS);
         if (rc < 0 && errno != EINTR) break;
 
-        /* Handle DRM page-flip completion event (or watchdog recovery if an event is lost) */
         bool flip_done = false;
         if (idx_drm >= 0 && (pfds[idx_drm].revents & (POLLIN | POLLERR | POLLHUP))) {
             char evbuf[256];
-            ssize_t r = read(kms.fd, evbuf, sizeof(evbuf));
-            if (r > 0) {
+            ssize_t r = read(st.kms.fd, evbuf, sizeof(evbuf));
+            if (r > 0 || (pfds[idx_drm].revents & (POLLERR | POLLHUP))) {
                 flip_done = true;
             } else if (r < 0 && errno != EAGAIN && errno != EINTR) {
-                fprintf(stderr, "[oneos-ios-drm] WARN: DRM event read failed (%s), resetting flip_pending\n", strerror(errno));
-                flip_done = true;
-            } else if (pfds[idx_drm].revents & (POLLERR | POLLHUP)) {
+                fprintf(stderr, "[oneos-ios-drm] WARN: DRM event read failed (%s), resetting flip_pending\n",
+                        strerror(errno));
                 flip_done = true;
             }
-        } else if (flip_pending && (now_ms() - flip_sent_ms >= 500)) {
-            fprintf(stderr, "[oneos-ios-drm] WARN: DRM page-flip event timeout (>500 ms), recovering\n");
+        } else if (st.flip_pending && (now_ms() - st.flip_sent_ms >= ONEOS_FLIP_TIMEOUT_MS)) {
+            fprintf(stderr, "[oneos-ios-drm] WARN: DRM page-flip event timeout (>%ums), recovering\n",
+                    ONEOS_FLIP_TIMEOUT_MS);
             flip_done = true;
         }
-        if (flip_done) {
-            flip_pending = false;
-            /* Keep a 1-frame release delay so Turnip never overwrites a buffer while
-             * Qualcomm SDE CMD-mode panel DMA is still finishing scanout. */
-            if (prev_shown_seq) display_send_pkt(disp_fd, kDisplayReleased, prev_shown_seq, 0, 0, 0);
-            prev_shown_seq = shown_seq;
-            shown_seq = inflight_seq;
-            inflight_seq = 0;
-            frames++;
-            uint64_t t = now_ms();
-            if (t - fps_t0 >= 2000) {
-                fprintf(stderr, "[oneos-ios-drm] %.1f fps (%llu frames, %s)\n",
-                        frames * 1000.0 / (t - fps_t0), (unsigned long long)frames,
-                        kms.atomic ? (kms.use_in_fence ? "atomic+in_fence" : "atomic+fence_wait") : "async_flip=1");
-                frames = 0;
-                fps_t0 = t;
-            }
-            if (!guest_panel_on && blank_pending) {
-                blank_pending = false;
-                if (kms.dumb[0].map) memset(kms.dumb[0].map, 0, kms.dumb[0].size);
-                if (kms_flip_fb(&kms, kms.dumb[0].fb_id, -1, true) == 1) {
-                    flip_pending = true;
-                    flip_sent_ms = now_ms();
-                    inflight_seq = 0;
-                }
-            } else if (queued_slot) {
-                ahb_slot_t *qs = queued_slot;
-                uint32_t qseq = queued_seq;
-                int qfence = queued_fence_fd;
-                queued_slot = NULL;
-                queued_seq = 0;
-                queued_fence_fd = -1;
-                if (qs->zero_copy && qs->fb_id) {
-                    if (kms_flip_fb(&kms, qs->fb_id, qfence, true) == 1) {
-                        flip_pending = true;
-                        flip_sent_ms = now_ms();
-                        inflight_seq = qseq;
-                    } else {
-                        if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
-                        shown_seq = qseq;
-                        frames++;
-                    }
-                } else {
-                    if (qfence >= 0) {
-                        struct pollfd fp = {qfence, POLLIN, 0};
-                        poll(&fp, 1, 200);
-                        close(qfence);
-                    }
-                    if (kms_present_ahb(&kms, qs)) {
-                        if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
-                        shown_seq = qseq;
-                        frames++;
-                    } else {
-                        /* Fallback mmap failed: release qseq immediately so gpu-host never stalls. */
-                        display_send_pkt(disp_fd, kDisplayReleased, qseq, 0, 0, 0);
-                    }
-                }
-            }
-        }
+        if (flip_done) bridge_handle_flip_done(&st);
 
-        /* Accept @idroid-display connection from gpu-host (non-blocking!) */
         if (pfds[idx_listen].revents & POLLIN) {
-            int c = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            int c = accept4(st.listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (c >= 0) {
-                if (disp_fd >= 0) {
-                    close(disp_fd);
-                    ahb_slots_clear(&kms);
-                    if (queued_fence_fd >= 0) { close(queued_fence_fd); queued_fence_fd = -1; }
-                    prev_shown_seq = 0; shown_seq = 0; inflight_seq = 0; queued_slot = NULL; queued_seq = 0; flip_pending = false;
-                }
-                disp_fd = c;
-                display_send_pkt(disp_fd, kDisplayShowing, 1, 0, 0, 0);
+                bridge_reset_display(&st);
+                st.disp_fd = c;
+                display_send_pkt(st.disp_fd, kDisplayShowing, 1, 0, 0, 0);
                 fprintf(stderr, "[oneos-ios-drm] Connected @idroid-display client\n");
             }
         }
-
-        /* Handle zero-copy GPU frames from @idroid-display */
         if (idx_disp >= 0 && (pfds[idx_disp].revents & (POLLIN | POLLERR | POLLHUP))) {
-            struct DisplayPacket p = {0};
-            struct iovec iov = {&p, sizeof(p)};
-            char cbuf[CMSG_SPACE(sizeof(int) * 4)] = {0};
-            struct msghdr msg = {0};
-            msg.msg_iov = &iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = cbuf;
-            msg.msg_controllen = sizeof(cbuf);
-            ssize_t n = recvmsg(disp_fd, &msg, MSG_CMSG_CLOEXEC);
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-                /* Spurious wakeup on non-blocking socket; keep looping. */
-            } else {
-                int fence_fd = -1;
-                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-                    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-                        memcpy(&fence_fd, CMSG_DATA(cm), sizeof(int));
-                    }
-                }
-                if (n != (ssize_t)sizeof(p)) {
-                    if (fence_fd >= 0) close(fence_fd);
-                    fprintf(stderr, "[oneos-ios-drm] @idroid-display disconnected\n");
-                    close(disp_fd);
-                    disp_fd = -1;
-                    ahb_slots_clear(&kms);
-                    if (queued_fence_fd >= 0) { close(queued_fence_fd); queued_fence_fd = -1; }
-                    prev_shown_seq = 0; shown_seq = 0; inflight_seq = 0; queued_slot = NULL; queued_seq = 0; flip_pending = false;
-                } else if (p.magic == kDisplayBuffer) {
-                    if (fence_fd >= 0) close(fence_fd);
-                    uint64_t id = (uint64_t)p.a | ((uint64_t)p.b << 32);
-                    /* Bounded wait for the follow-up AHardwareBuffer handle message so a stalled
-                     * peer can never freeze the main DRM/touch loop indefinitely. */
-                    struct pollfd bp = {disp_fd, POLLIN, 0};
-                    AHardwareBuffer *ahb = NULL;
-                    if (poll(&bp, 1, 500) > 0 && (bp.revents & POLLIN) &&
-                        AHardwareBuffer_recvHandleFromUnixSocket(disp_fd, &ahb) == 0 && ahb) {
-                        kms_register_ahb(&kms, id, ahb);
-                    } else {
-                        fprintf(stderr, "[oneos-ios-drm] AHardwareBuffer_recvHandleFromUnixSocket timed out or failed\n");
-                    }
-                } else if (p.magic == kDisplayFrame) {
-                    uint64_t id = (uint64_t)p.a | ((uint64_t)p.b << 32);
-                    uint32_t seq = p.c;
-                    if (!guest_panel_on) {
-                        if (fence_fd >= 0) close(fence_fd);
-                        display_send_pkt(disp_fd, kDisplayReleased, seq, 0, 0, 0);
-                    } else {
-                    ahb_slot_t *s = NULL;
-                    for (int i = 0; i < kms.nslots; i++) {
-                        if (kms.slots[i].id == id) { s = &kms.slots[i]; break; }
-                    }
-                    if (s) {
-                        if (flip_pending) {
-                            if (queued_seq) display_send_pkt(disp_fd, kDisplayReleased, queued_seq, 0, 0, 0);
-                            if (queued_fence_fd >= 0) close(queued_fence_fd);
-                            queued_slot = s;
-                            queued_seq = seq;
-                            queued_fence_fd = fence_fd;
-                        } else if (s->zero_copy && s->fb_id) {
-                            /* Hand fence_fd directly to kernel via DRM Atomic IN_FENCE_FD
-                             * (no userspace CPU poll on the Atomic path). */
-                            if (kms_flip_fb(&kms, s->fb_id, fence_fd, true) == 1) {
-                                flip_pending = true;
-                                flip_sent_ms = now_ms();
-                                inflight_seq = seq;
-                            } else {
-                                if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
-                                shown_seq = seq;
-                                frames++;
-                            }
-                        } else {
-                            if (fence_fd >= 0) {
-                                struct pollfd fp = {fence_fd, POLLIN, 0};
-                                poll(&fp, 1, 200);
-                                close(fence_fd);
-                            }
-                            if (kms_present_ahb(&kms, s)) {
-                                if (shown_seq) display_send_pkt(disp_fd, kDisplayReleased, shown_seq, 0, 0, 0);
-                                shown_seq = seq;
-                                frames++;
-                            } else {
-                                /* Fallback mmap failed: release seq immediately so gpu-host never stalls. */
-                                display_send_pkt(disp_fd, kDisplayReleased, seq, 0, 0, 0);
-                            }
-                        }
-                    } else {
-                        if (fence_fd >= 0) close(fence_fd);
-                        display_send_pkt(disp_fd, kDisplayReleased, seq, 0, 0, 0);
-                    }
-                    }
-                } else {
-                    if (fence_fd >= 0) close(fence_fd);
-                }
-            }
+            bridge_handle_display_msg(&st);
         }
-
-        /* Drain incoming hostlink messages and track IDPW guest display power state */
         if (idx_host >= 0 && (pfds[idx_host].revents & (POLLIN | POLLERR | POLLHUP))) {
-            uint8_t drain[4096];
-            ssize_t r = recv(host_fd, drain, sizeof(drain), 0);
-            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
-                close(host_fd);
-                host_fd = -1;
-            } else if (r >= 16) {
-                for (ssize_t off = 0; off + 16 <= r; off += 4) {
-                    uint32_t magic = 0;
-                    memcpy(&magic, drain + off, 4);
-                    if (magic == 0x57504449u /* 'IDPW' */) {
-                        uint32_t on_val = 0;
-                        memcpy(&on_val, drain + off + 4, 4);
-                        bool new_on = (on_val != 0);
-                        if (new_on != guest_panel_on) {
-                            guest_panel_on = new_on;
-                            fprintf(stderr, "[oneos-ios-drm] Guest display power -> %s\n",
-                                    guest_panel_on ? "ON" : "OFF");
-                            if (!guest_panel_on) {
-                                /* Flip pure-black OLED framebuffer so every pixel turns off. */
-                                if (queued_seq) {
-                                    display_send_pkt(disp_fd, kDisplayReleased, queued_seq, 0, 0, 0);
-                                    queued_seq = 0;
-                                }
-                                if (queued_fence_fd >= 0) { close(queued_fence_fd); queued_fence_fd = -1; }
-                                queued_slot = NULL;
-                                if (flip_pending) {
-                                    blank_pending = true;
-                                } else {
-                                    if (kms.dumb[0].map) memset(kms.dumb[0].map, 0, kms.dumb[0].size);
-                                    if (kms_flip_fb(&kms, kms.dumb[0].fb_id, -1, true) == 1) {
-                                        flip_pending = true;
-                                        flip_sent_ms = now_ms();
-                                        inflight_seq = 0;
-                                    }
-                                }
-                            } else {
-                                blank_pending = false;
-                            }
-                        }
-                        off += 12;
-                    }
-                }
-            }
+            bridge_handle_hostlink_rx(&st);
         }
-
-        /* Process evdev touch and hardware keys (and recover automatically if a node drops) */
-        for (int i = 0; i < nev; i++) {
+        for (int i = 0; i < st.nev; i++) {
             short rev = pfds[ev_base + i].revents;
-            if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
-                evdev_needs_reopen = true;
-                continue;
-            }
-            if (!(rev & POLLIN)) continue;
-            ev_dev_t *e = &evdevs[i];
-            struct input_event ev;
-            ssize_t r;
-            while ((r = read(e->fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
-                if (e->kind == EV_KEYS && ev.type == EV_KEY) {
-                    if (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) {
-                        bool down = (ev.value != 0);
-                        if (ev.code == KEY_VOLUMEUP) vol_up = down;
-                        else vol_down = down;
-
-                        if (vol_up && vol_down) {
-                            /* Entering One UI escape chord: release any held volume key in iOS
-                             * and suppress further volume events until both keys are released. */
-                            if (!chord_active) {
-                                hostlink_send_key(host_fd, 0x0C, 0xE9, 0);
-                                hostlink_send_key(host_fd, 0x0C, 0xEA, 0);
-                                chord_active = true;
-                                chord_start = now_ms();
-                            }
-                        } else if (chord_active) {
-                            chord_start = 0;
-                            if (!vol_up && !vol_down) chord_active = false;
-                        } else {
-                            uint32_t usage = (ev.code == KEY_VOLUMEUP) ? 0xE9u : 0xEAu;
-                            hostlink_send_key(host_fd, 0x0C, usage, down ? 1u : 0u);
-                        }
-                    } else if (ev.code == KEY_POWER) {
-                        if (ev.value == 1 && !guest_panel_on) wake_samsung_tsp();
-                        hostlink_send_key(host_fd, 0x0C, 0x30, ev.value ? 1 : 0);
-                    }
-                } else if (e->kind == EV_TOUCH) {
-                    if (ev.type == EV_KEY && ev.code == KEY_WAKEUP && ev.value == 1) {
-                        /* Firmware double-tap to wake on Samsung OLED Takeover (OneiOS #203):
-                         * forward as one Power press/release only while guest display is off. */
-                        if (e->wake_gesture && !guest_panel_on) {
-                            wake_samsung_tsp();
-                            hostlink_send_key(host_fd, 0x0C, 0x30, 1);
-                            hostlink_send_key(host_fd, 0x0C, 0x30, 0);
-                            fprintf(stderr, "[oneos-ios-drm] Hardware touch KEY_WAKEUP -> guest wake\n");
-                        }
-                    } else if (ev.type == EV_ABS) {
-                        if (ev.code == ABS_MT_SLOT && ev.value >= 0 && ev.value < MAX_SLOTS) {
-                            e->slot = ev.value;
-                        } else if (ev.code == ABS_MT_TRACKING_ID) {
-                            e->tid[e->slot] = ev.value;
-                            e->dirty[e->slot] = true;
-                        } else if (ev.code == ABS_MT_POSITION_X) {
-                            e->x[e->slot] = ev.value;
-                            e->dirty[e->slot] = true;
-                        } else if (ev.code == ABS_MT_POSITION_Y) {
-                            e->y[e->slot] = ev.value;
-                            e->dirty[e->slot] = true;
-                        }
-                    } else if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
-                        /* Input queue overflow: release all active fingers and resync slots so
-                         * touches can never get stuck down. */
-                        hostlink_send_time(host_fd, now_ns());
-                        float dx = (float)(e->max_x - e->min_x);
-                        float dy = (float)(e->max_y - e->min_y);
-                        for (int s = 0; s < MAX_SLOTS; s++) {
-                            if (e->prev_tid[s] >= 0) {
-                                float nx = (float)(e->x[s] - e->min_x) / (dx > 0 ? dx : 1.0f);
-                                float ny = (float)(e->y[s] - e->min_y) / (dy > 0 ? dy : 1.0f);
-                                hostlink_send_touch(host_fd, (uint32_t)s, 2 /* up */, nx, ny);
-                            }
-                            e->tid[s] = -1;
-                            e->prev_tid[s] = -1;
-                            e->dirty[s] = false;
-                        }
-                        e->slot = 0;
-                    } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                        bool any = false;
-                        for (int s = 0; s < MAX_SLOTS; s++) {
-                            if (e->dirty[s]) { any = true; break; }
-                        }
-                        if (any) {
-                            /* Use the exact kernel CLOCK_MONOTONIC event timestamp when EVIOCSCLOCKID
-                             * succeeded, preserving true hardware touch velocity for 120Hz scrolling. */
-                            uint64_t ev_ns = 0;
-                            if (e->mono_clock) {
-                                ev_ns = (uint64_t)ev.time.tv_sec * 1000000000ULL +
-                                        (uint64_t)ev.time.tv_usec * 1000ULL;
-                            }
-                            hostlink_send_time(host_fd, ev_ns ? ev_ns : now_ns());
-                            float dx = (float)(e->max_x - e->min_x);
-                            float dy = (float)(e->max_y - e->min_y);
-                            for (int s = 0; s < MAX_SLOTS; s++) {
-                                if (!e->dirty[s]) continue;
-                                e->dirty[s] = false;
-                                float nx = (float)(e->x[s] - e->min_x) / (dx > 0 ? dx : 1.0f);
-                                float ny = (float)(e->y[s] - e->min_y) / (dy > 0 ? dy : 1.0f);
-                                if (e->prev_tid[s] < 0 && e->tid[s] >= 0) {
-                                    /* Snap rim touches on DOWN so iOS recognizes edge swipes
-                                     * (Home bar, Back from left edge, Control/Notification Center). */
-                                    float sx = nx, sy = ny;
-                                    if (sy >= 0.965f) sy = 0.998f;
-                                    else if (sy <= 0.035f) sy = 0.002f;
-                                    if (sx <= 0.035f) sx = 0.002f;
-                                    else if (sx >= 0.965f) sx = 0.998f;
-                                    hostlink_send_touch(host_fd, (uint32_t)s, 0 /* down */, sx, sy);
-                                } else if (e->prev_tid[s] >= 0 && e->tid[s] < 0) {
-                                    hostlink_send_touch(host_fd, (uint32_t)s, 2 /* up */, nx, ny);
-                                } else if (e->tid[s] >= 0) {
-                                    hostlink_send_touch(host_fd, (uint32_t)s, 1 /* move */, nx, ny);
-                                }
-                                e->prev_tid[s] = e->tid[s];
-                            }
-                        }
-                    }
-                }
-            }
-            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
-                evdev_needs_reopen = true;
-            }
+            if (rev & (POLLERR | POLLHUP | POLLNVAL)) st.evdev_needs_reopen = true;
+            else if (rev & POLLIN) bridge_handle_evdev(&st, &st.evdevs[i]);
         }
-
-        if (chord_start && (now_ms() - chord_start >= 1500)) {
+        if (st.chord_start && (now_ms() - st.chord_start >= ONEOS_ESCAPE_CHORD_MS)) {
             fprintf(stderr, "[oneos-ios-drm] Vol+ + Vol- held 1.5s -> returning to One UI\n");
             g_stop = 1;
         }
     }
 
-    if (queued_fence_fd >= 0) close(queued_fence_fd);
-    if (disp_fd >= 0) {
-        display_send_pkt(disp_fd, kDisplayShowing, 0, 0, 0, 0);
-        close(disp_fd);
-    }
-    if (host_fd >= 0) close(host_fd);
-    close(listen_fd);
-    close_evdevs(evdevs, nev);
-    kms_close(&kms);
-    watchdog_close_magic(&wd_fd);
+    if (st.disp_fd >= 0) display_send_pkt(st.disp_fd, kDisplayShowing, 0, 0, 0, 0);
+    bridge_reset_display(&st);
+    if (st.host_fd >= 0) close(st.host_fd);
+    close(st.listen_fd);
+    close_evdevs(st.evdevs, st.nev);
+    kms_close(&st.kms);
+    watchdog_close_magic(&st.wd_fd);
     return 0;
 }
