@@ -62,7 +62,7 @@ jobs:
             ~/.cargo/git
             work/src/reims-vgpu
             work/src/metal2vulkan
-          key: gpu2-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          key: gpu2-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/**') }}
           restore-keys: gpu2-
 
       # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
@@ -82,22 +82,29 @@ jobs:
           path: |
             build/gpu/bundle/reims-graphics.bundle
             build/gpu/bundle-watch/reims-graphics.bundle
-          key: bundle-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+          key: bundle-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
 
       - name: GPU sources
         run: |
-          # Working copies kept from another pin or other patches (restore-keys) do not match:
-          # cloned anew then, beside the target directory, which keeps the dependencies' builds.
-          # A kept working copy's index keeps its time: git's reads write it anew, and reims-vgpu's
-          # library is built again (its link, minutes) where the index is newer than its last build.
+          # Working copies kept from another pin or other patches (restore-keys) get the patches
+          # applied anew in place, which leaves the files no patch changed their times. One that
+          # cannot be (kept from before the patches were a series, or a patch that does not
+          # apply) is cloned anew, beside the target directory, which keeps the dependencies' builds.
+          # A kept working copy that matches keeps its index's time: git's reads write it anew, and
+          # reims-vgpu's library is built again (its link, minutes) where the index is newer than
+          # its last build. The same HEAD is the same sources: gpu-sources.sh's commits are the
+          # same from any run.
           IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
           if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
           if scripts/gpu-sources.sh; then
-            if [ -f "$RUNNER_TEMP/index-time" ]; then touch -r "$RUNNER_TEMP/index-time" $IDX; fi
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" $IDX
+            fi
           else
             for d in work/src/reims-vgpu work/src/metal2vulkan; do
               git -C $d status --short | head -20
-              git -C $d diff --full-index | diff - gpu/patches/${d##*/}.patch | head -60 || true
+              git -C $d log --oneline -30 | cat || true
             done
             find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
             scripts/gpu-sources.sh
