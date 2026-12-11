@@ -28,7 +28,7 @@
 
 ### Known limitations (honest status)
 - **Userspace only:** macOS binaries run over `ikernel`, not a real XNU kernel; kernel extensions, virtualization, App Store DRM, and iCloud/Apple ID services do not work.
-- **No prebuilt DarwinKMS releases yet:** building from source currently requires Android NDK 29 + Go 1.26 (and macOS/Xcode only if rebuilding `reims-graphics.bundle` locally).
+- **Early alpha builds:** an unsigned-firmware-free alpha APK pre-release is available under [Releases](https://github.com/crisazas/DarwinKMS/releases); building from source requires Android NDK 29 + Go 1.26 (and macOS/Xcode only if rebuilding `reims-graphics.bundle` locally).
 - **macOS gaps:** no CoreAudio output on macOS yet, no external USB/Bluetooth keyboard/mouse passthrough in App Mode yet, first-run in-app `SetupActivity` IPSW download/install for macOS has not yet been tested end-to-end (tested on a prepared root), and some sandboxed `.appex` extensions abort in `secinitd`.
 
 See [KNOWN-ISSUES.md](KNOWN-ISSUES.md), [macos/README.md](macos/README.md), and [oneos/README.md](oneos/README.md) for full details.
