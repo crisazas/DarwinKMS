@@ -76,6 +76,12 @@ from the firmware, not from a switch:
 - **Identity.** `fwprep registry` writes `System/Library/Caches/idroid/identity` (model,
   board, system version, panel) beside the registry for a root that is not the phone's;
   `ikernel` answers `sysctl` and sizes the framebuffer from it, and is the phone without it.
+  The panel's shape reaches the app too: the GPU's host draws the guest's panel size
+  (`Gpu.java` passes the identity's `panel_width`/`panel_height` as `--mode`), and
+  `PanelView` lays the panel out by the size the display link's pictures carry
+  (`DisplayLink.frameSize`), which is that mode's: under hardware rendering the pictures go
+  to the layer, not through the link's frames, so the view's bitmap never sees them. A
+  watch's case keeps its own geometry (`WatchCase`), so its layout ignores the host's size.
 - **No personas.** A watch's `launchd` spawns nothing into a persona; a process without one
   is in the system persona there.
 - **Carousel, not SpringBoard**, is kept in the job cache; setup (pairing with a phone) is
@@ -200,7 +206,7 @@ the app's network access:
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
-| `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell` or `app`) |
+| `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell`, `app` or `local`) |
 | `tests/guest/` | self-checking test programs that run as iOS processes (built with the iOS SDK, `arm64e`) |
 | `tests/host/` | tests of `ikernel`'s own parts, run on the device |
 | `docs/` | developer documentation and GPU engineering notes |

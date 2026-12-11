@@ -4,6 +4,8 @@ package main
 
 import (
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -215,5 +217,72 @@ func TestRewritePauthKeepsCorecrypto(t *testing.T) {
 	b, m := pauthImage("/usr/lib/system/libcorecrypto.dylib")
 	if n := rewriteCode(b, m, Options{Ldar: true}); n != 0 {
 		t.Errorf("rewrote %d in corecrypto, whose FIPS self-test hashes its code", n)
+	}
+}
+
+// A cache file's header fields are the file's: a mapping table, a mapping or a
+// rebase chain past its end is an error naming the file, not a slice-bounds panic
+// (or a silently accepted mapping).
+func TestMalformedCacheHeader(t *testing.T) {
+	build := func(mutate func(b []byte)) []byte {
+		b := make([]byte, 0x200)
+		copy(b, "dyld_v1  arm64e")
+		mutate(b)
+		return b
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(b []byte)
+	}{
+		{"slide mapping table", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x10000)
+			le.PutUint32(b[0x13c:], 1)
+		}},
+		{"plain mapping table", func(b []byte) {
+			le.PutUint32(b[0x10:], 0x10000)
+			le.PutUint32(b[0x14:], 1)
+		}},
+		{"mapping out of the file", func(b []byte) {
+			le.PutUint32(b[0x10:], 0x40)
+			le.PutUint32(b[0x14:], 1)
+			le.PutUint64(b[0x40+8:], 0x1000)  // size
+			le.PutUint64(b[0x40+16:], 0x1000) // file offset
+		}},
+		{"slide info out of the file", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x40)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x40+24:], 0x2000) // slide info offset
+			le.PutUint64(b[0x40+32:], 0x100)  // slide info size
+		}},
+		{"rebase chain out of the file", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)   // mapping size
+			le.PutUint64(b[0x80+24:], 0x180)  // slide info offset
+			le.PutUint64(b[0x80+32:], 0x40)   // slide info size
+			le.PutUint32(b[0x180:], 5)        // version
+			le.PutUint32(b[0x180+4:], 0x1000) // page size
+			le.PutUint32(b[0x180+8:], 1)      // pages
+			le.PutUint16(b[0x180+24:], 0x1F8) // a chain entry with 8 bytes...
+			le.PutUint64(b[0x1F8:], 1<<52)    // ...whose next is 8 bytes past the file
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e")
+			if err := os.WriteFile(path, build(tc.mutate), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := func() (err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("prepareCacheFile panicked: %v", r)
+					}
+				}()
+				return prepareCacheFile(path, Options{})
+			}()
+			if err == nil {
+				t.Fatal("malformed cache accepted")
+			}
+		})
 	}
 }

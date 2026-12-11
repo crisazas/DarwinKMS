@@ -41,10 +41,12 @@ public final class MainActivity extends Activity {
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
+    private WatchCase watchCase;
+
     private android.view.View withWatchCase(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
-        all.addView(new WatchCase(this, panel, () -> link));
+        all.addView(watchCase = new WatchCase(this, panel, () -> link));
         return all;
     }
 
@@ -175,9 +177,16 @@ public final class MainActivity extends Activity {
         if (macControls != null && macControls.handleKeyEvent(e)) return true;
         int usage;
         switch (e.getKeyCode()) {
-            case KeyEvent.KEYCODE_VOLUME_UP: usage = watch ? PanelLink.USAGE_HOME : PanelLink.USAGE_VOLUME_UP; break;
-            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = watch ? PanelLink.USAGE_POWER : PanelLink.USAGE_VOLUME_DOWN; break;
+            case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
+            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
             default: return super.dispatchKeyEvent(e);
+        }
+        // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
+        // go on turning it while held (the crown is pressed, and the side button, on the case).
+        if (watch) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN && watchCase != null)
+                watchCase.spin(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP, e.getRepeatCount());
+            return true;
         }
         if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
             link.key(usage, e.getAction() == KeyEvent.ACTION_DOWN);
@@ -278,9 +287,17 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        final PanelLink startLink = link;
+        final AudioLink startSound = new AudioLink();
+        sound = startSound;
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
+            int port = Kernel.panelPort;
+            if (state != Kernel.State.FAILED && port > 0) {
+                startLink.start(port);
+                startSound.start(port + 1);
+            }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
             if (state == Kernel.State.FAILED)
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
@@ -293,9 +310,6 @@ public final class MainActivity extends Activity {
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
-        link.start();
-        sound = new AudioLink();
-        sound.start();
         try { camera = new CameraLink(this); }
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
         volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
@@ -390,7 +404,7 @@ public final class MainActivity extends Activity {
         volumeHandler.removeCallbacks(volumePoll);
         audio.unregisterAudioDeviceCallback(deviceCallback);
         if (volume != null) volume.stop();
-        sound.stop();
+        if (sound != null) sound.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel, this);

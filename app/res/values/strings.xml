@@ -41,6 +41,7 @@
     <string name="gpu_body">iOS draws with this device\'s GPU where it can. Without it, iOS draws on the processor: it works, but slowly.</string>
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
+    <string name="gpu_apps">The GPU can draw the faces and apps of the watch; the screen is put together on the processor.</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
     <string name="gpu_refused">The GPU cannot draw for iOS: iOS will draw on the processor (slower).</string>
 

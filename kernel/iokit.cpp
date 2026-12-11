@@ -5,6 +5,7 @@
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
@@ -93,6 +94,34 @@ struct Value {
       if (kv.first == key) return &kv.second;
     return nullptr;
   }
+
+  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
+  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
+  // height as doubles).
+  bool is_float() const { return bits == 63 || bits == 31; }
+
+  // The number's value as a double.
+  double real() const {
+    if (bits == 63) {
+      double d;
+      memcpy(&d, &num, 8);
+      return d;
+    }
+    if (bits == 31) {
+      float f;
+      memcpy(&f, &num, 4);
+      return f;
+    }
+    return static_cast<double>(static_cast<int64_t>(num));
+  }
+
+  // The number as an integer: a floating-point one truncated toward zero, and one out of range
+  // (or NaN) the largest, which no size or count is.
+  uint64_t integer() const {
+    if (!is_float()) return num;
+    double d = real();
+    return d > -9.2e18 && d < 9.2e18 ? static_cast<uint64_t>(static_cast<int64_t>(d)) : UINT64_MAX;
+  }
 };
 
 bool equal(const Value& a, const Value& b) {
@@ -111,7 +140,7 @@ bool equal(const Value& a, const Value& b) {
     return bytes(a, &x) && bytes(b, &y) && x == y;
   }
   switch (a.t) {
-    case Value::kNumber: return a.num == b.num;
+    case Value::kNumber: return a.is_float() || b.is_float() ? a.real() == b.real() : a.num == b.num;
     case Value::kBool: return a.b == b.b;
     case Value::kString: case Value::kData: return a.s == b.s;
     case Value::kArray: case Value::kSet:
@@ -814,6 +843,22 @@ void sync_display_timing() {
   }
 }
 
+// The disk's size is the phone's storage, where the files are: statfs answers that storage's
+// free space, and Settings takes the used space as the disk's size less that. The registry
+// is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
+void size_disk() {
+  char hp[path::kMax];
+  path::resolve("/private/var", true, hp);
+  struct statfs hs{};
+  statfs(hp, &hs);
+  const uint64_t size = static_cast<uint64_t>(hs.f_blocks) * hs.f_bsize;
+  for (auto& n : g_nodes) {
+    if (n.cls != "IOMedia") continue;
+    for (auto& kv : n.props.dict)
+      if (kv.first == "Size") kv.second.num = size;
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -837,6 +882,7 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   sync_display_timing();
+  size_disk();
   add_accelerator();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
@@ -2080,8 +2126,8 @@ void motion_properties(int node, const Request& rq) {
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
-  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->num);
-  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->num));
+  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
+  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
 void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns) {
@@ -2249,7 +2295,7 @@ bool accepting(const std::string& cls) {
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
-  return v && v->t == Value::kNumber ? v->num : 0;
+  return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {

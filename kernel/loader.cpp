@@ -231,10 +231,13 @@ void restore_metal_compositor() {
 // tools/fwprep/cache.go: "uuid HEX", then "ADDRESS WORD" a line), and those words go back, in
 // this process's copy of the pages. Nothing of the firmware is in ikernel for it. The file
 // must be this cache's, by the UUID in the cache's header; a root without one (prepared
-// before fwprep kept it) stays as it is, drawn on the CPU.
+// before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
+// from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
+// those of fwprep's second file, which has all but the window server's (appsRestoreFile).
 void restore_replaced_words(const char* host_dir) {
   char p[path::kMax];
-  snprintf(p, sizeof p, "%s/idroid-restore", host_dir);
+  snprintf(p, sizeof p, "%s/%s", host_dir,
+           gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   int fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     logf("ikernel: no %s: the window server stays on the CPU", p);

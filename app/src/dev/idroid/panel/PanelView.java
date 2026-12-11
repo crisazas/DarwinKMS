@@ -61,6 +61,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
     private Runnable onLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
+    /**
+     * A watch seen from an angle (WatchCase turns it): the picture is drawn through this, and a
+     * touch comes back through its inverse. Guarded by lock; `posed` false: seen from the front.
+     */
+    private final android.graphics.Matrix pose = new android.graphics.Matrix(), poseBack = new android.graphics.Matrix();
+    private boolean posed, away;  // away: its back is to the eye, and nothing of it shows
     private static final int MAX_FINGERS = 5;
     /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
     private static final float RIM_MM = 5f;
@@ -94,6 +100,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // seen and when, and when the first after it came (0: none yet).
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
+    // The host pictures' size the rectangle was made for (0 where it is not made for them: the
+    // link's frames, a watch, no link). Main thread's; the link's reads it and posts back.
+    private volatile long laidOutSize;
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
@@ -106,6 +115,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
+    /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
+    private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
+    /**
+     * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
+     * this boot's own, and the layer shows the panel. The count is the process's and never goes
+     * back, so a boot whose window server draws on the processor is not taken for the one before.
+     */
+    private static volatile long layerFramesAtBoot;
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private volatile boolean failed;  // the boot ended: the word and its reason are the screen, and the layer is hidden
@@ -158,6 +175,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** A new boot: the failure the last one ended with goes. */
     void clearFailure() {
+        layerFramesAtBoot = DisplayLink.frames();
         failed = false;
         status = "";
         statusDetail = "";
@@ -249,14 +267,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
         float aspect = defaultAspect;
+        int panelWidth = 0, panelHeight = 0;
+        long hostSize = 0;  // the host's, where the layout is made for it
         synchronized (lock) {
-            if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
+            if (frame != null) {
+                aspect = (float) frame.getWidth() / frame.getHeight();
+                panelWidth = frame.getWidth();
+                panelHeight = frame.getHeight();
+            }
+        }
+        if (panelWidth == 0 && !watch) {
+            // Hardware rendering: the pictures go to the layer, not through the link's frames, so
+            // the shape is the one the host's pictures carry, which is the guest's panel. Without
+            // it the panel keeps the shape Device gives: the iPhone's, however the guest draws.
+            // A watch keeps Device's: the GPU's host draws the iPhone's panel there too, and the
+            // case around the panel is sized from the watch's own (WatchCase).
+            hostSize = DisplayLink.frameSize();
+            int w = (int) (hostSize >>> 32), h = (int) hostSize;
+            if (w > 0 && h > 0) {
+                aspect = (float) w / h;
+                panelWidth = w;
+                panelHeight = h;
+            } else {
+                hostSize = 0;
+            }
         }
         float w = Math.min(width, height * aspect), h;
-        int panelWidth;
-        synchronized (lock) {
-            panelWidth = frame != null ? frame.getWidth() : 0;
-        }
         if (watch) {
             w *= WATCH_FILL;
             if (panelWidth == 0) panelWidth = Device.WATCH.panelWidth;
@@ -265,6 +301,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         h = w / aspect;
         pixelScale = panelWidth > 0 ? w / panelWidth : 0;
+        laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
             screen.set(left, top, left + w, top + h);
@@ -274,6 +311,50 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         placeLayer();
         Runnable told = onLayout;
         if (told != null) post(told);
+    }
+
+    /**
+     * How the panel is seen (null: from the front), as WatchCase sees its case; `away` where
+     * the watch has its back to the eye (or its edge): nothing of the panel shows then, and
+     * no touch reaches it.
+     */
+    void pose(android.graphics.Matrix m, boolean away) {
+        boolean hidden;
+        synchronized (lock) {
+            boolean was = this.away;
+            posed = m != null && m.invert(poseBack);
+            if (posed) pose.set(m);
+            this.away = away || (m != null && !posed);
+            hidden = this.away && !was;
+        }
+        if (hidden) cancelTouches();  // no later event of theirs reaches iOS: they end here
+        draw();
+    }
+
+    /**
+     * Whether the panel can be seen from an angle: what the link brings is drawn here and can;
+     * the GPU's layer is the system's, which lays it flat. A layer that starts to show after
+     * the watch was turned lies flat at once all the same: draw and onTouchEvent ask this for
+     * themselves, and WatchCase, which looks again while it is turned, straightens its case.
+     */
+    boolean canPose() {
+        return DisplayLink.frames() == layerFramesAtBoot;
+    }
+
+    /** Every touch iOS has of this view ends, cancelled where it last was; the side button held by one, too. */
+    private void cancelTouches() {
+        if (link == null) return;
+        long now = SystemClock.uptimeMillis() * 1000000L;  // the clock of a touch's own time
+        for (int f = 0; f < MAX_FINGERS; f++) {
+            if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
+            link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f]);
+            pointerOfFinger[f] = -1;
+        }
+        if (waking) {
+            waking = false;
+            refreshGestureExclusion();
+            link.key(PanelLink.USAGE_POWER, false);
+        }
     }
 
     /** The panel's rectangle in this view, and how many of this screen's pixels one of its own is. */
@@ -310,6 +391,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void draw() {
         synchronized (drawLock) {  // the link's thread, the main one and a boot's all draw
             float alpha;
+            boolean byFrame;
+            synchronized (lock) {
+                if (!surfaceReady) return;
+                byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
+            }
+            // The link's frames give the shape once they come; under hardware rendering none do,
+            // so the shape is the size its pictures carry, and a size that is not the one the
+            // rectangle was made for makes it again (the first picture comes after the surface's
+            // first layout; the app coming back to the front makes one too).
+            if (byFrame) layoutByFrameSize();
             synchronized (lock) {
                 if (!surfaceReady) return;
                 Canvas c = getHolder().lockHardwareCanvas();
@@ -317,7 +408,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 try {
                     c.drawColor(Color.BLACK);
                     c.save();
-                    if (watch) c.clipPath(outline); else c.clipRect(screen);
+                    boolean turned = canPose();  // under the GPU's layer the panel lies flat
+                    if (posed && turned) c.concat(pose);
+                    if (away && turned) c.clipRect(0, 0, 0, 0);
+                    else if (watch) c.clipPath(outline); else c.clipRect(screen);
                     long now = SystemClock.uptimeMillis();
                     float shown = iosShown(now);
                     if (failed) {
@@ -369,6 +463,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         c.translate(screen.centerX() - room / 2, screen.centerY());
         detail.draw(c);
         c.restore();
+    }
+
+    /**
+     * Lays the panel out again where the host's pictures are a size the rectangle was not made
+     * for. The main thread's: the link calls it through DisplayLink.onFrameSize, and a draw does
+     * it too, for a picture that came while the view was drawing.
+     */
+    void layoutByFrameSize() {
+        long size = DisplayLink.frameSize();
+        if (size == 0 || size == laidOutSize || watch) return;
+        if (getWidth() <= 0 || getHeight() <= 0) return;
+        layoutScreen(getWidth(), getHeight());
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -609,7 +715,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             x = (px - screen.left) / screen.width();
             y = (py - screen.top) / screen.height();
         }
-        link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+        fingerX[finger] = Math.max(0f, Math.min(1f, x));
+        fingerY[finger] = Math.max(0f, Math.min(1f, y));
+        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger]);
     }
 
     // ---- Android's back ----
@@ -706,6 +814,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        android.graphics.Matrix back = null;
+        if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
+            synchronized (lock) {
+                if (away) return true;
+                if (posed) back = new android.graphics.Matrix(poseBack);
+            }
+        }
+        if (back == null) return touch(e);
+        MotionEvent on = MotionEvent.obtain(e);  // where the finger is on the panel as it is turned
+        on.transform(back);
+        try {
+            return touch(on);
+        } finally {
+            on.recycle();
+        }
+    }
+
+    private boolean touch(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
         synchronized (lock) {
