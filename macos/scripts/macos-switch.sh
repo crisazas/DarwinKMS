@@ -16,7 +16,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 STAGE="/data/local/tmp/oneos-ios"
 MACOS_DIR="/data/local/tmp/macos"
-GPU_DIR="/data/local/tmp/idroid-gpu"
+GPU_DIR="${MACOS_GPU_DIR:-auto}"     # auto -> /data/local/tmp/macos/gpu if present, else /data/local/tmp/idroid-gpu
 MODE="${MACOS_SWITCH_MODE:-full}"   # full (recommended) | fast | freeze
 RES="${MACOS_RES:-1080x2340}"
 PPI="${MACOS_PPI:-416}"
@@ -83,6 +83,13 @@ KEEP_RUNNING="${KEEP_RUNNING}"
 STAGE="${STAGE}"
 MACOS_DIR="${MACOS_DIR}"
 GPU_DIR="${GPU_DIR}"
+if [ "\${GPU_DIR}" = "auto" ]; then
+    if [ -x "\${MACOS_DIR}/gpu/bin/gpu-host" ]; then
+        GPU_DIR="\${MACOS_DIR}/gpu"
+    else
+        GPU_DIR="/data/local/tmp/idroid-gpu"
+    fi
+fi
 RES="${RES}"
 PPI="${PPI}"
 TOUCH_ROTATE="${TOUCH_ROTATE}"
@@ -122,6 +129,15 @@ macos_gpu_pids() {
 }
 
 kill_macos() {
+    # Gracefully SIGTERM gpu-host first so reims-vgpu flushes its persistent pipeline cache.
+    _gpids="\$(macos_gpu_pids)"
+    if [ -n "\$_gpids" ]; then
+        kill -TERM \$_gpids 2>/dev/null || true
+        _w=0
+        while [ -n "\$(macos_gpu_pids)" ] && [ \$_w -lt 25 ]; do
+            sleep 0.1; _w=\$((_w + 1))
+        done
+    fi
     for _pass in 1 2 3; do
         for _bin in oneos-ios-drm oneos-ios-audio; do
             kill -9 \$(pidof "\$_bin" 2>/dev/null || true) 2>/dev/null || true

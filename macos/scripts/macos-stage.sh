@@ -330,7 +330,7 @@ PY
     '"
 }
 
-if [ "${MODE}" != "ikernel" ] && [ "${MODE}" != "user" ] && \
+if [ "${MODE}" != "ikernel" ] && [ "${MODE}" != "user" ] && [ "${MODE}" != "gpu" ] && \
    [ ! -d "${ROOT_SRC}/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" ]; then
     echo "ERROR: prepared macOS rootfs not found at ${ROOT_SRC}" >&2
     exit 1
@@ -451,11 +451,26 @@ case "${MODE}" in
         echo "==> Streaming full macOS rootfs -> ${DST}/root ..."
         tar -C "${ROOT_SRC}" -cf - . | adb_cmd exec-in "tar -C ${DST}/root -xf -"
         ;;
+    gpu)
+        if [ ! -x "${REPO_ROOT}/build/gpu/host/bin/gpu-host" ]; then
+            echo "ERROR: built gpu-host not found at ${REPO_ROOT}/build/gpu/host/bin/gpu-host (run scripts/build-gpu.sh lib host)" >&2
+            exit 1
+        fi
+        echo "==> Staging isolated macOS gpu-host stack -> ${DST}/gpu (leaving /data/local/tmp/idroid-gpu untouched)..."
+        adb_cmd shell "mkdir -p ${DST}/gpu/bin ${DST}/gpu/lib ${DST}/gpu/tmp ${DST}/gpu/turnip"
+        adb_cmd push "${REPO_ROOT}/build/gpu/host/bin/gpu-host" "${DST}/gpu/bin/gpu-host" >/dev/null
+        adb_cmd push "${REPO_ROOT}/build/gpu/host/bin/reims-vgpu-compile" "${DST}/gpu/bin/reims-vgpu-compile" >/dev/null
+        adb_cmd push "${REPO_ROOT}/build/gpu/host/lib/libreims_vgpu.so" "${DST}/gpu/lib/libreims_vgpu.so" >/dev/null
+        adb_cmd shell "chmod 755 ${DST}/gpu/bin/gpu-host ${DST}/gpu/bin/reims-vgpu-compile ${DST}/gpu/lib/libreims_vgpu.so && \
+            if [ ! -f ${DST}/gpu/turnip/libvulkan_freedreno.so ] && [ -d /data/local/tmp/idroid-gpu/turnip ]; then \
+                cp -a /data/local/tmp/idroid-gpu/turnip/* ${DST}/gpu/turnip/; \
+            fi"
+        ;;
     ikernel)
         echo "==> Pushed ikernel only to ${DST}/ikernel"
         ;;
     *)
-        echo "Usage: macos/scripts/macos-stage.sh [cli|gui|user|full|ikernel]" >&2
+        echo "Usage: macos/scripts/macos-stage.sh [cli|gui|user|gpu|full|ikernel]" >&2
         exit 2
         ;;
 esac
