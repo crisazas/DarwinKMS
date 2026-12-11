@@ -184,7 +184,7 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
  #[cfg(test)]
  mod tests;
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
-index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431db6b1f80 100644
+index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..281774ea9d94f782ac9b7e2fc4ee6fdf0673c678 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
 @@ -2607,7 +2607,7 @@ impl Device {
@@ -196,6 +196,31 @@ index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431
      pub(crate) fn set_quiesce_within(&self, within: Duration) {
          *self.shared.quiesce_within.lock() = within;
      }
+@@ -2854,6 +2854,24 @@ impl<'a> QueueClaim<'a> {
+ }
+ 
+ impl CompleteAnswer {
++    /// Android's host can release this source early only after a window draw has read it.
++    /// The control-ring sequence number identifies the present even across a host timeout.
++    #[cfg(target_os = "android")]
++    pub fn android_copy_notice(&self) -> Box<dyn FnOnce() + Send> {
++        let shared = self.shared.clone();
++        let epoch = self.epoch;
++        let notice = RgfxMsgHeader {
++            r#type: 0x49444350, // IDCP, gpu-host's kPresentCopied
++            size: size_of::<RgfxMsgHeader>() as u32,
++            seqno: self.seqno,
++        };
++        Box::new(move || {
++            if let Some(shared) = shared.upgrade() {
++                shared.post_unwaiting(notice.as_bytes(), epoch);
++            }
++        })
++    }
++
+     /// Posts the `COMPLETE` with `status` onto the control completion ring, waiting for nothing,
+     /// on whichever thread gives it: the platform's that run a command buffer's handlers, where a
+     /// drain's or a display hold's answer is given as the buffer completes, hold up every queue's
 diff --git a/crates/reims-vgpu-graphics/src/device/tests.rs b/crates/reims-vgpu-graphics/src/device/tests.rs
 index b377c6f02f92b8f86284570f80ce3660bf46f16d..2125cc14212cee244e11d8780c8bfa7f1c2f08f3 100644
 --- a/crates/reims-vgpu-graphics/src/device/tests.rs
@@ -901,6 +926,103 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  libc.workspace = true
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
+diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
+index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..0fd777f6ecd1ca5746d8cc03d9b8f1a34f593a2f 100644
+--- a/crates/reims-vgpu-vulkan/build.rs
++++ b/crates/reims-vgpu-vulkan/build.rs
+@@ -239,8 +239,55 @@ fn main() -> Result<(), String> {
+     }
+     write_record(&steps, &out.join(RECORD))?;
+     let dir = std::env::var_os("RVG_METALLIB_DIR");
+-    if !cfg!(target_os = "macos") {
+-        let dir = dir.map_or_else(|| manifest.join(COMMITTED), PathBuf::from);
++    // iDroid: a Mac without Apple's Metal compiler takes the committed metallibs as any other host
++    // does, whose record `copy_checked` holds to these sources, and `RVG_COMMITTED_METALLIBS` asks
++    // for them by hand on a Mac that has one. An export is a build of Apple's compiler for the
++    // record's sake, so neither answers it: the exporter would otherwise report success with
++    // nothing written.
++    println!("cargo:rerun-if-env-changed=RVG_COMMITTED_METALLIBS");
++    let exporting = std::env::var_os("RVG_METALLIB_EXPORT").is_some();
++    // The variable is the opt-in and nothing else: set, it takes the committed metallibs whether
++    // or not a compiler is installed here, which a Mac that has both is told.
++    let opted_in = std::env::var_os("RVG_COMMITTED_METALLIBS").is_some() && !exporting;
++    // Opted in, nothing of this Mac's Xcode decides what is built, so none of it is watched: a
++    // kept target directory then stays fresh on another machine, where the compiler's path (a
++    // mount of its own since Xcode 26) or its time is another and would build the crate again.
++    if cfg!(target_os = "macos") && !opted_in {
++        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
++        // The compiler a Mac would run is what this script decides from, and its own file is the
++        // one path that names it without walking the Xcode tree: a selection that moves to an Xcode
++        // elsewhere shows up as a compiler path that is not there. The link `xcode-select` records
++        // the selection in would catch it too, and is deliberately not watched: it is a symlink into
++        // the tree, so cargo would scan every Xcode on every incremental build.
++        for path in ["/usr/bin/xcrun", "/usr/bin/xcode-select"] {
++            println!("cargo:rerun-if-changed={path}");
++        }
++        if let Some(compiler) = metal_compiler_path() {
++            println!("cargo:rerun-if-changed={}", compiler.display());
++        }
++    }
++    if !cfg!(target_os = "macos") || opted_in {
++        // `RVG_METALLIB_DIR` is a host's own directory and stays one wherever it is set; a Mac
++        // never reads it (its builds compile), so on the opt-in path the committed set is the
++        // subject, which is what the variable names.
++        let dir = match dir {
++            Some(dir) if !cfg!(target_os = "macos") => PathBuf::from(dir),
++            _ => manifest.join(COMMITTED),
++        };
++        // The diagnostic names the directory the build actually took, since more than one can be
++        // named: the variable's, this crate's committed set, or a Mac's, which is the committed
++        // one even where `RVG_METALLIB_DIR` is set.
++        if opted_in {
++            println!(
++                "cargo:warning=RVG_COMMITTED_METALLIBS takes the metallibs in {}{}",
++                dir.display(),
++                if cfg!(target_os = "macos") && have_metal_toolchain() {
++                    ", though this Mac's Xcode has a compiler that runs"
++                } else {
++                    ""
++                }
++            );
++        }
+         return copy_checked(&steps, &dir, &out);
+     }
+     if dir.is_some() {
+@@ -482,6 +529,34 @@ fn xcrun_stdin(tool: &[&str], input: &Path, output: &Path) -> Result<(), String>
+ }
+ 
+ /// Runs `xcrun -sdk macosx <tool...> <input> -o <output>`, failing on a non-zero exit.
++/// The path `xcrun -sdk macosx --find metal` names, where there is one: the compiler the
++/// compiled-by-Apple path would run, watched so a cached build cannot outlive it.
++fn metal_compiler_path() -> Option<PathBuf> {
++    let out = Command::new("xcrun")
++        .args(["--sdk", "macosx", "--find", "metal"])
++        .stderr(std::process::Stdio::null())
++        .output()
++        .ok()?;
++    if !out.status.success() {
++        return None;
++    }
++    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
++    (!path.is_empty()).then(|| PathBuf::from(path))
++}
++
++/// Whether Apple's Metal compiler is installed *and runs*: `--find` alone names a path that a
++/// broken or half-selected toolchain also has, and the compiled-by-Apple path would then fail
++/// somewhere less legible than here. `metal --version` is the check; stderr is silent either way.
++fn have_metal_toolchain() -> bool {
++    Command::new("xcrun")
++        .args(["--sdk", "macosx", "metal", "--version"])
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status()
++        .map(|status| status.success())
++        .unwrap_or(false)
++}
++
+ fn xcrun(tool: &[&str], input: &Path, output: &Path) -> Result<(), String> {
+     let mut cmd = Command::new("xcrun");
+     cmd.args(["-sdk", "macosx"])
 diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
 index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c50318a35 100644
 --- a/crates/reims-vgpu-vulkan/src/answer.rs
@@ -2654,9 +2776,18 @@ index af1fd2c36d254be7fd19ad4191bd177f13df541b..22c6b22ef6065cb06ad24eb69f7365c4
  )]
  pub(crate) fn none(why: &str) {
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e746bd12a 100644
+index 323eae85200036f6aad97056e62fc5b401729ee7..2579337dac3af427f1c5a9b40603b40e7a4a206b 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
+@@ -126,7 +126,7 @@ use reims_vgpu_video::paravirt;
+ use reims_vgpu_vulkan::core::host::HostQueue;
+ use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
+ use reims_vgpu_vulkan::core::num::ToU64;
+-use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
++use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
+ use reims_vgpu_vulkan::core::platform::device::{GpuDevice, SettleBounds};
+ use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, Deadline};
+ use reims_vgpu_vulkan::core::platform::resource::Texture;
 @@ -188,16 +188,16 @@ mod compile;
  mod completion;
  mod create_waits;
@@ -2695,6 +2826,98 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e
  }
  
  /// A graphics device's callbacks. `raise_interrupt` is called on the thread that posts the event
+@@ -2542,7 +2542,7 @@ pub(crate) struct DisplayHold {
+     /// The block the texture lies in, its offset and size; `None` for one in none.
+     span: Option<(u64, u64)>,
+     /// Given when the hold goes.
+-    answers: Mutex<Vec<DrainAnswer>>,
++    answers: Mutex<DisplayHoldAnswers>,
+     /// Whether every write of the bytes the texture reads is the platform's work, queued behind
+     /// a window draw of it scheduled before ([`SurfacePresent`]'s `queued`): a draw of it
+     /// then holds the presents' answers until it is scheduled, not until it has finished
+@@ -2550,6 +2550,23 @@ pub(crate) struct DisplayHold {
+     queued: bool,
+ }
+ 
++#[derive(Default)]
++struct DisplayHoldAnswers {
++    released: Vec<DrainAnswer>,
++    #[cfg(target_os = "android")]
++    copied: Option<DrainAnswer>,
++}
++
++#[cfg(target_os = "android")]
++impl DisplayHold {
++    fn notify_copied(&self) {
++        let notice = self.answers.lock().copied.take();
++        if let Some(notice) = notice {
++            notice();
++        }
++    }
++}
++
+ impl Drop for DisplayHold {
+     fn drop(&mut self) {
+         if let Some((at, size)) = self.span {
+@@ -2558,7 +2575,7 @@ impl Drop for DisplayHold {
+                 trail::Held::at(None, Some(at)),
+             );
+         }
+-        for answer in self.answers.get_mut().drain(..) {
++        for answer in self.answers.get_mut().released.drain(..) {
+             answer();
+         }
+     }
+@@ -2787,12 +2804,18 @@ impl<P: Platform> Presented<P> {
+         }
+         let join = Arc::new(DisplayHold {
+             span: None,
+-            answers: Mutex::new(vec![answer]),
++            answers: Mutex::new(DisplayHoldAnswers {
++                released: vec![answer],
++                ..Default::default()
++            }),
+             queued: false,
+         });
+         for hold in held {
+             let join = Arc::clone(&join);
+-            hold.answers.lock().push(Box::new(move || drop(join)));
++            hold.answers
++                .lock()
++                .released
++                .push(Box::new(move || drop(join)));
+         }
+         drop(live);
+         Box::new(move || drop(join))
+@@ -3084,7 +3107,16 @@ impl<P: Platform> DrawnPresents<P> {
+         if answers.is_none() && hold.is_none() {
+             return;
+         }
+-        let finished = Box::new(move |_| drop((answers, hold)));
++        let finished = Box::new(move |_info: CompletedInfo| {
++            #[cfg(target_os = "android")]
++            if _info.status
++                == reims_vgpu_vulkan::core::platform::types::CommandBufferStatus::COMPLETED
++                && let Some(source) = &hold
++            {
++                source.notify_copied();
++            }
++            drop((answers, hold));
++        });
+         no_catch(command_buffer.add_completed_handler(OnFault::Die, finished));
+     }
+ }
+@@ -5655,6 +5687,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // Its block is held from here, before the texture's destroy and the block's
+                 // release can come: the present shows it later.
+                 let shown = presented.hold(texture, view, span, queued);
++                #[cfg(target_os = "android")]
++                {
++                    shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
++                }
+                 let color = staging.lock().take();
+                 self.presents.present(
+                     display,
 diff --git a/crates/reims-vgpu/src/graphics/av1.rs b/crates/reims-vgpu/src/graphics/av1.rs
 index 460a0aca8ea4e63df687d256f2da91ae5a4093ab..ebd8d332931d4366ad3a124516f5d06dcb2f2bb9 100644
 --- a/crates/reims-vgpu/src/graphics/av1.rs
@@ -2992,6 +3215,113 @@ index a5f38b6bf658d2dbb3dcc662df81c909f36a4cdd..8f16665ac3249055463bc3a106e4c130
      pub(crate) fn fail_next_pass(&mut self) {
          self.fail_passes += 1;
      }
+diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
+index 1e1a0e2b1ff0b0667c7b498858b1ab2503d7097c..02d837747861ca57370eabf52966a01f5794b352 100644
+--- a/crates/reims-vgpu/src/graphics/rt_window.rs
++++ b/crates/reims-vgpu/src/graphics/rt_window.rs
+@@ -172,6 +172,26 @@ struct RtPresenter {
+     swapchain: RtSwapchain,
+ }
+ 
++#[cfg(target_os = "android")]
++impl super::DrawnPresents<RtPlatform> {
++    /// A drawable's scheduled callback runs after Vulkan accepted its submission, or on
++    /// retirement with Error. Only the former orders the next GPU write after this copy.
++    pub(super) fn on_window_submission(
++        &self,
++        buffer: &metal2vulkan_runtime::CommandBuffer,
++    ) -> Result<(), metal2vulkan_runtime::Error> {
++        if let Some(source) = self.hold.as_ref().filter(|h| h.queued) {
++            let source = Arc::clone(source);
++            buffer.add_scheduled_handler(move |buffer| {
++                if buffer.status() == metal2vulkan_runtime::CommandBufferStatus::Scheduled {
++                    source.notify_copied();
++                }
++            })?;
++        }
++        Ok(())
++    }
++}
++
+ impl Presenter for RtPresenter {
+     /// The next image, the display drawn into it, with `cursor` drawn over it where the window
+     /// draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and `overlay` over all
+@@ -206,6 +226,8 @@ impl Presenter for RtPresenter {
+                 if !swapchain.encode_ready(frame, &command_buffer) {
+                     return None;
+                 }
++                #[cfg(target_os = "android")]
++                presents.on_window_submission(command_buffer.rt()).ok()?;
+                 presents.after(&command_buffer);
+                 if window_times::on() {
+                     // Its GPU time, for the host's summary (the module doc).
+@@ -251,6 +273,66 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(target_os = "android")]
++    #[test]
++    fn copy_notice_survives_a_draw_that_retires_without_running() {
++        use super::super::{DisplayHold, DisplayHoldAnswers};
++        use reims_vgpu_vulkan::core::platform::command::CommandQueue as _;
++        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++
++        let platform = crate::rt_test_end::platform();
++        let device = platform.system_default_device().expect("a Vulkan device");
++        let gate = device.rt().new_shared_event().unwrap();
++        let frame = Arc::new(Presented::<RtPlatform>::default());
++        for queued in [true, false] {
++            let count = Arc::new(AtomicU32::new(0));
++            let observed = Arc::clone(&count);
++            let hold = Arc::new(DisplayHold {
++                span: None,
++                queued,
++                answers: parking_lot::Mutex::new(DisplayHoldAnswers {
++                    copied: Some(Box::new(move || {
++                        observed.fetch_add(1, Ordering::SeqCst);
++                    })),
++                    ..Default::default()
++                }),
++            });
++            let ran = device.rt().new_shared_event().unwrap();
++            for attempt in 0..=2 {
++                let queue = device.new_command_queue().unwrap();
++                let buffer = queue.command_buffer(OnFault::Return).unwrap().unwrap();
++                if attempt == 0 {
++                    buffer
++                        .rt()
++                        .encode_wait_for_event(gate.as_event(), 1)
++                        .unwrap();
++                }
++                buffer
++                    .rt()
++                    .encode_signal_event(ran.as_event(), attempt + 1)
++                    .unwrap();
++                let mut draw = frame.drawn();
++                draw.hold = Some(Arc::clone(&hold));
++                draw.on_window_submission(buffer.rt()).unwrap();
++                draw.after(&buffer);
++                buffer.commit(OnFault::Return).unwrap();
++                if attempt == 0 {
++                    queue.rt().abandon();
++                }
++                buffer.wait_until_completed(OnFault::Return).unwrap();
++                assert_eq!(
++                    buffer.rt().error(),
++                    (attempt == 0).then_some(metal2vulkan_runtime::CommandBufferError::NotRun)
++                );
++                assert_eq!(
++                    ran.signaled_value(),
++                    if attempt == 0 { 0 } else { attempt + 1 }
++                );
++                assert_eq!(count.load(Ordering::SeqCst), u32::from(attempt > 0));
++            }
++        }
++    }
++
+     /// On the host's GPU, once rt's device is lost (here a loss reported to rt as its own
+     /// `vkQueueSubmit2`'s, rt's `Device::report_loss`) the sink makes no presenter, and asks the
+     /// window for no surface: a window made after the loss stays empty (the module doc, "A lost
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
 index 0e957b8474d4d15ce244dc55b2591fca38060d11..3073613d94e643f77f0b3eaaf1e1ffecbab79288 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs

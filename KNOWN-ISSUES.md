@@ -16,6 +16,26 @@ causes, all fixed in [v0.2](https://github.com/tiann/iDroid/releases/tag/v0.2):
 **Uninstall v0.1 first**, then install the latest release and let it download and prepare the
 firmware again: a system v0.1 prepared does not get the fixes.
 
+## Fixed after v0.3, not yet released
+
+These are fixed on `main` but not in [v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3);
+they come with the next release, and need no new issue:
+
+- **Settings freezes when opened** (no scrolling, no row answers, for 30 seconds to 2 minutes, then
+  it recovers): #123, fixed by #131.
+- **The Adreno 740 (Snapdragon 8 Gen 2) fails the GPU check**, so iOS draws on the processor: fixed
+  by #125, which draws through Mesa's Turnip.
+- **iOS shows no battery level**: #88, fixed by #107.
+- **Black squares or speckle at rounded corners** on the Adreno 750 (Snapdragon 8 Gen 3): fixed by
+  #85. Glitches still there on the next release go to #261.
+- **A phone with a 5.10 kernel and pointer authentication is refused by the guide**: #237 probes
+  the kernel's PAC key control instead of asking for Linux 5.13.
+
+Still open in v0.3 and on `main`:
+
+- **No network in some apps, or in all of iOS**: #210.
+- **Android's navigation gestures or keys get in the way of iOS's** (Home, Back): #87.
+
 ## How long it takes
 
 On the test phone (Adreno 840), preparing the firmware takes about two minutes after the download,
@@ -31,19 +51,19 @@ no issue.
 | Requirement | Notes |
 | --- | --- |
 | LSE atomics | Older cores such as Cortex-A73/A53 (the Snapdragon 685's) lack them and **will not be supported**: iOS has about a million of these instructions, and doing them in software would make it too slow (#17). |
-| Linux 5.13 or later (5.10 where the processor has no PAuth) | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
+| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI); 5.10 where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
 | 8 GB of memory | |
 | 50 GB of free storage | |
 
-Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement, and
-it ships in the next release after v0.2 (#20).
+Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that requirement in
+[v0.3](https://github.com/tiann/iDroid/releases/tag/v0.3) (#20).
 
 ## GPU
 
 | GPU | State |
 | --- | --- |
-| Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
-| Mali | Not yet: iOS draws on the processor (it works, slowly). Tracked in #28 (draft: #64). |
+| Adreno | Mostly supported: the test phone has an Adreno 840, and the first-boot problem on the 750, 825, 829 and 830 is fixed in v0.2. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver is below the floor, draws through Mesa's Turnip, which the package carries ([docs/gpu/adreno-740-turnip.md](docs/gpu/adreno-740-turnip.md)). Some models fail the GPU check (the Snapdragon 7 Gen 4's, #61). |
+| Mali | Supported where the driver clears the runtime's floor (tested on Mali-G715 / Pixel 9a and Mali-G2 Ultra NX / Dimensity 9600 Pro, Vulkan 1.4); Mali GPUs without `VK_EXT_robustness2::nullDescriptor` (e.g. Mali-G720, Mali-G925) or `logicOp`/`dualSrcBlend` still draw on the CPU and remain tracked in #28 (#103). |
 | PowerVR | Not yet, as above. Tracked in #16. |
 
 That is the case when the guide's "Graphics" item says the GPU cannot draw for iOS. To ask for a
