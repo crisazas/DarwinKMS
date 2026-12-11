@@ -33,7 +33,16 @@ enum Device {
             new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
             new long[] {39628L, 5033164800L},
             new long[] {11_201_016_522L, 0L, 1_200_000_000L, 10_000_000L, 300_000_000L},
-            24_000_000_000L, 352f / 430f, 352);
+            24_000_000_000L, 352f / 430f, 352),
+    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS cryptex. */
+    MAC("MacBookAir10,1", "MacBook Air", "macOS", "27.2.1", "26B131", "mac",
+            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
+            25595954706L,
+            new String[] {"Firmware/all_flash/DeviceTree.j313ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
+            new long[] {43125L, 2415919104L, 11274289152L},
+            new long[] {18_000_000_000L, 7_641_786_443L, 2_000_000_000L, 10_000_000L, 300_000_000L},
+            65_000_000_000L, 16f / 9f, 1920);
 
     /** The model, as fwprep's `-device` takes it, and what the guide calls the device and its system. */
     final String model, name, system, version, build;
@@ -90,6 +99,27 @@ enum Device {
         return d;
     }
 
+    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    static int[] macPanelGeometry(Context c) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) disp.getRealMetrics(dm);
+        else dm = c.getResources().getDisplayMetrics();
+        int w = Math.max(dm.widthPixels, dm.heightPixels);
+        int h = Math.min(dm.widthPixels, dm.heightPixels);
+        if (w < 1280 || h < 720) { w = 1920; h = 1080; }
+        // Cap width at 2560 while keeping even dimensions and aspect ratio.
+        if (w > 2560) {
+            h = Math.round(h * (2560f / w));
+            w = 2560;
+        }
+        w &= ~1;
+        h &= ~1;
+        int ppi = dm.densityDpi >= 120 && dm.densityDpi <= 1000 ? dm.densityDpi : 416;
+        return new int[] {w, h, ppi};
+    }
+
     /**
      * The guide's words are about iOS on an iPhone; for another device they name its system
      * and it instead (styles kept).
@@ -97,7 +127,8 @@ enum Device {
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String[][] swaps = {{PHONE.name, name}, {"iPhone", "Apple Watch"}, {PHONE.system, system}};
+        String shortName = this == WATCH ? "Apple Watch" : name;
+        String[][] swaps = {{PHONE.name, name}, {"iPhone", shortName}, {PHONE.system, system}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
                 b.replace(at, at + swap[0].length(), swap[1]);
