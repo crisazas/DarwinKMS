@@ -488,7 +488,7 @@ void patch_shared_cache_fast_svc() {
 }  // namespace
 
 namespace {
-struct KnownFile { uint64_t dev, ino; char path[256]; };
+struct KnownFile { uint64_t dev, ino; char path[512]; };
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -803,9 +803,10 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 
   uint64_t rnd[6];
   getrandom(rnd, sizeof rnd, 0);
+  char exec_apple[path::kMax + 32];
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
   char apple[12][160];
   int napple = 0;
-  snprintf(apple[napple++], 160, "executable_path=%s", guest_path);
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
   snprintf(apple[napple++], 160, "main_stack=0x%llx,0x%llx,0x%llx,0x%llx",
            (unsigned long long)kTop, (unsigned long long)kSize, (unsigned long long)lo, 0ull);
@@ -840,6 +841,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
   ptrs[np++] = 0;
+  ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
   ptrs[np++] = 0;
   sp &= ~15ull;

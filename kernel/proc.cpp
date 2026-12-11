@@ -71,7 +71,7 @@ struct Proc {
   std::atomic<uint32_t> suspend_seq;
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  char path[256];
+  char path[512];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
@@ -539,7 +539,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&which, act + 20, 4);
       ILOG(kLoad, "posix_spawn %s: port action type %d port %#x which %d", gpath, type, port, which);
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
-      else if (type == 4) ipc::registered_set(slot, which, port);       // PSPA_REGISTERED_PORTS
+      else if (type == 2) {                                             // PSPA_AU_SESSION
+        uint64_t asid = 0;
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession && asid) {
+          shm::Hold h(g->lock);
+          g->procs[pslot].asid = static_cast<int32_t>(asid);
+        }
+      } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
   }

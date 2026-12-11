@@ -284,6 +284,13 @@ Sys persona_call(const uint64_t* a) {
 
 }  // namespace
 
+int32_t audit_auid_of(int32_t asid) {
+  auto* t = audit_table();
+  shm::Hold h(t->lock);
+  auto* s = audit_find_locked(t, asid ? asid : 100000);
+  return s ? s->auid : -1;
+}
+
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
     case B_memorystatus_control: {

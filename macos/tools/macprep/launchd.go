@@ -83,6 +83,10 @@ var macDisabledLabels = map[string]bool{
 	"com.apple.timed":                         true, // crash-loops without NTP/RTC hardware service
 	"com.apple.colorsyncd":                    true, // crash-loops and blocks WindowServer ColorSync XPC workers
 	"com.apple.mobileactivationd":             true, // crash-loops without SEP/activation hardware
+	"com.apple.AMPDeviceDiscoveryAgent":       true, // crash-loops: missing optional MobileDevice.framework
+	"com.apple.Siri.agent":                    true, // crash-loops without Siri audio/voice assets
+	"com.apple.sirittsd":                      true, // crash-loops without Siri TTS assets
+	"com.apple.SiriTTSTrainingAgent":          true,
 }
 
 func jobProgram(job map[string]any) string {
@@ -191,6 +195,21 @@ func pruneLaunchdCmd(args []string) error {
 			onDemand++
 		}
 
+		if *mode == "gui" {
+			lds["/System/Library/LaunchDaemons/com.darwinkms.display.plist"] = map[string]any{
+				"Label": "com.darwinkms.display",
+				"ProgramArguments": []any{
+					"/usr/bin/ruby",
+					"/Library/Application Support/DarwinKMS/desktop-init.rb",
+					"--daemon",
+				},
+				"UserName":          "root",
+				"RunAtLoad":         true,
+				"StandardOutPath":   "/dev/null",
+				"StandardErrorPath": "/dev/null",
+			}
+		}
+
 		if *probeCmd != "" {
 			lds["/System/Library/LaunchDaemons/dev.darwinkms.macos-probe.plist"] = map[string]any{
 				"Label":             "dev.darwinkms.macos-probe",
@@ -259,7 +278,20 @@ func pruneLaunchdCmd(args []string) error {
 			written++
 		}
 	}
-	fmt.Printf("pruned launchd.plist (mode=%s): core=%d on_demand=%d removed=%d synced_plists=%d\n",
-		*mode, kept, onDemand, removed, written)
+	// Also disable known crash-looping LaunchAgents (move aside into LaunchAgents.disabled).
+	laDir := filepath.Join(root, "System/Library/LaunchAgents")
+	laDis := laDir + ".disabled"
+	disabledAgents := 0
+	for label := range macDisabledLabels {
+		src := filepath.Join(laDir, label+".plist")
+		if _, err := os.Stat(src); err == nil {
+			_ = os.MkdirAll(laDis, 0o755)
+			if err := os.Rename(src, filepath.Join(laDis, label+".plist")); err == nil {
+				disabledAgents++
+			}
+		}
+	}
+	fmt.Printf("pruned launchd.plist (mode=%s): core=%d on_demand=%d removed=%d synced_plists=%d disabled_agents=%d\n",
+		*mode, kept, onDemand, removed, written, disabledAgents)
 	return nil
 }

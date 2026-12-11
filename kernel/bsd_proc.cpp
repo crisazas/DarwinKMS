@@ -61,7 +61,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
   uint64_t buf = a[4], cap = a[5];
   int self = proc::self_pid();
   int32_t target_ppid = 0;
-  char target_path[256] = {};
+  char target_path[512] = {};
   if (call == 2) {
     // Any process in the table: answers are about it (`self` below means the target).
     int32_t t = pid ? pid : self;

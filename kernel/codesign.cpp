@@ -81,7 +81,7 @@ void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
 
 struct Sig {
   uint32_t hash;
-  char path[256];
+  char path[512];
   char ident[256];
   char team[64];
   uint64_t slice_offset;
@@ -268,7 +268,7 @@ Sys csops(Ctx&, const uint64_t* a) {
   int32_t pid = static_cast<int32_t>(a[0]);
   uint32_t ops = static_cast<uint32_t>(a[1]);
   uint64_t uaddr = a[2], usize = a[3];
-  char gpath[256];
+  char gpath[512];
   if (!proc::path_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath)) return Sys::fail(d::ESRCH_);
   switch (ops) {
     case 0: {  // STATUS: as a hardened, validated platform binary: CS_VALID, HARD, KILL,

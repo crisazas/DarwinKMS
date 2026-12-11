@@ -146,6 +146,7 @@ with open(os.path.join(out, "swcursor.plist"), "wb") as f:
 desktop_agent = {
     "Label": "com.darwinkms.desktop",
     "LimitLoadToSessionType": ["LoginWindow", "Aqua"],
+    "ProcessType": "Interactive",
     "ProgramArguments": [
         "/usr/bin/ruby",
         "/Library/Application Support/DarwinKMS/desktop-init.rb",
@@ -161,6 +162,20 @@ PY
     cat <<'RUBY' > "${tmpdir}/desktop-init.rb"
 #!/usr/bin/ruby
 # SPDX-License-Identifier: GPL-3.0-or-later
+
+# Daemon mode: wait for Finder in gui/501 via launchd IPC, then launch Aqua desktop backdrop immediately.
+if ARGV.include?("--daemon")
+  240.times do
+    out = `/bin/launchctl print gui/501/com.apple.Finder 2>/dev/null`
+    if out.include?("state = running")
+      exec("/bin/launchctl", "asuser", "501", "/usr/bin/ruby",
+           "/Library/Application Support/DarwinKMS/desktop-init.rb", "--aqua")
+    end
+    sleep 0.25
+  end
+  exit 0
+end
+
 require "fiddle"
 $stdout.sync = true
 $stderr.sync = true
@@ -172,10 +187,11 @@ rot_fn = Fiddle::Function.new(sl["SLSSetDisplayRotation"], [Fiddle::TYPE_INT, Fi
 w_fn = Fiddle::Function.new(cg["CGDisplayPixelsWide"], [Fiddle::TYPE_INT], Fiddle::TYPE_SIZE_T)
 h_fn = Fiddle::Function.new(cg["CGDisplayPixelsHigh"], [Fiddle::TYPE_INT], Fiddle::TYPE_SIZE_T)
 
-# Wait for WindowServer display to come online, then rotate to 270 deg CCW landscape
+# Wait for WindowServer display to come online, then rotate to 270 deg CCW landscape if portrait
 15.times do
   did = main_id_fn.call
   if did != 0
+    break if w_fn.call(did) > h_fn.call(did)
     r = rot_fn.call(did, 270)
     break if r == 0
   end
@@ -183,7 +199,13 @@ h_fn = Fiddle::Function.new(cg["CGDisplayPixelsHigh"], [Fiddle::TYPE_INT], Fiddl
 end
 
 # LoginWindow renders DefaultAerial.jpg natively; host Desktop backdrop in Aqua user session.
-exit 0 if Process.uid == 0
+exit 0 if Process.uid == 0 && !ARGV.include?("--aqua")
+# Avoid duplicate backdrop if Stage-2 LaunchAgent also runs later.
+if File.exist?("/tmp/darwinkms-backdrop.pid")
+  old = File.read("/tmp/darwinkms-backdrop.pid").to_i
+  exit 0 if old > 1 && old != Process.pid && (Process.kill(0, old) rescue false)
+end
+File.write("/tmp/darwinkms-backdrop.pid", Process.pid.to_s) rescue nil
 
 objc = Fiddle.dlopen("/usr/lib/libobjc.A.dylib")
 Fiddle.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation")
@@ -228,19 +250,20 @@ win = msg_rect_init.call(
   2, # NSBackingStoreBuffered
   0
 )
-# Layer -2147483623: above WindowManager fallback (-2147483624), below Finder desktop icons (-2147483603)
-msg1_i.call(win, sel_reg.call("setLevel:"), -2147483623)
+# Layer -2147483610: above WallpaperAgent/WindowManager fallback (-2147483623/-2147483624), below Finder desktop icons (-2147483603)
+msg1_i.call(win, sel_reg.call("setLevel:"), -2147483610)
 msg1_i.call(win, sel_reg.call("setIgnoresMouseEvents:"), 1)
 # CanJoinAllSpaces (1) | Stationary (16) | IgnoresCycle (64) = 81
 msg1_i.call(win, sel_reg.call("setCollectionBehavior:"), 81)
 msg1_i.call(win, sel_reg.call("setHasShadow:"), 0)
 
+img_path = File.exist?("/Library/Application Support/DarwinKMS/wallpaper.jpg") ? "/Library/Application Support/DarwinKMS/wallpaper.jpg" : "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
 img = msg1.call(
   msg0.call(get_cls.call("NSImage"), sel_reg.call("alloc")),
   sel_reg.call("initWithContentsOfFile:"),
-  nsstr.call("/System/Library/Wallpapers/.default/DefaultAerial.jpg")
+  nsstr.call(img_path)
 )
-img_h = pw * 9.0 / 16.0
+img_h = img_path.end_with?("wallpaper.jpg") ? ph : (pw * 9.0 / 16.0)
 img_y = (ph - img_h) / 2.0
 root_v = msg_rect_only.call(
   msg0.call(get_cls.call("NSView"), sel_reg.call("alloc")),
@@ -295,6 +318,21 @@ RUBY
     adb_cmd push "${tmpdir}/swcursor.plist" "${DST}/root/private/var/empty/Library/Preferences/.GlobalPreferences.plist" >/dev/null
     adb_cmd push "${tmpdir}/swcursor.plist" "${DST}/root/Library/Preferences/com.apple.windowserver.plist" >/dev/null
     adb_cmd push "${tmpdir}/desktop-init.rb" "${DST}/root/Library/Application Support/DarwinKMS/desktop-init.rb" >/dev/null
+    # Pre-scale 6016x3384 DefaultAerial.jpg -> 2340x1080 aspect-fill JPEG (~250 KB) for instant Aqua wallpaper load
+    if [ -f "${ROOT_SRC}/System/Library/Wallpapers/.default/DefaultAerial.jpg" ]; then
+        python3 - "${ROOT_SRC}/System/Library/Wallpapers/.default/DefaultAerial.jpg" "${tmpdir}/wallpaper.jpg" <<'PY' 2>/dev/null || true
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+tw, th = 2340, 1080
+scale = max(tw / im.width, th / im.height)
+nw, nh = int(round(im.width * scale)), int(round(im.height * scale))
+im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+x0, y0 = (nw - tw) // 2, (nh - th) // 2
+im.crop((x0, y0, x0 + tw, y0 + th)).save(sys.argv[2], quality=90, optimize=True)
+PY
+        [ -f "${tmpdir}/wallpaper.jpg" ] && adb_cmd push "${tmpdir}/wallpaper.jpg" "${DST}/root/Library/Application Support/DarwinKMS/wallpaper.jpg" >/dev/null
+    fi
     adb_cmd push "${tmpdir}/com.darwinkms.desktop.plist" "${DST}/root/System/Library/LaunchAgents/com.darwinkms.desktop.plist" >/dev/null
     # Ensure WindowServer disables Layer-2 SCL HW cursor via EnvironmentVariables
     if adb_cmd pull "${DST}/root/System/Library/LaunchDaemons/com.apple.WindowServer.plist" "${tmpdir}/ws.plist" >/dev/null 2>&1; then
