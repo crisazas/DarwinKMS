@@ -102,6 +102,20 @@ const Mount& mount_of(const char* guest) {
   return *best;
 }
 
+// On macOS, the immutable OS trees (/System outside /System/Volumes/Data, /usr, /bin, /sbin)
+// live on the read-only sealed System volume snapshot (MNT_RDONLY | MNT_SNAPSHOT +
+// VOL_CAP_FMT_SEALED), while firmlinked user-data paths (/Users, /Library, /private,
+// /Applications) remain writable under "/". Reporting sealed SSV semantics lets launchd
+// verify system plists with SIP fully engaged.
+bool is_macos_sealed_path(const char* guest) {
+  if (!loader::is_macos()) return false;
+  auto pfx = [&](const char* s, size_t len) {
+    return strncmp(guest, s, len) == 0 && (guest[len] == 0 || guest[len] == '/');
+  };
+  return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20)) ||
+         pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
+}
+
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memset(out, 0, 2168);
   struct statfs hs{};
@@ -383,7 +397,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (error_packed) o.put32(0);
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  const Mount& mnt = mount_of(guest_path);
+  Mount mnt = mount_of(guest_path);
+  bool sealed_sys = strcmp(mnt.on, "/") == 0 && is_macos_sealed_path(guest_path);
+  if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
@@ -486,7 +502,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // Omit VOL_CAP_FMT_PATH_FROM_ID (0x4000) on macOS where ATTR_CMN_PARENTID returns 2
           // so LaunchServices and NSURL bookmarks store real paths instead of collapsing to "/".
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 |
-                                    0x2000 | (loader::is_macos() ? 0u : 0x4000u) | 0x10000 | 0x20000;
+                                    0x2000 | (loader::is_macos() ? 0u : 0x4000u) | 0x10000 | 0x20000 |
+                                    (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
           uint32_t caps[8] = {fmt_caps,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
                                   0x80000,
@@ -817,7 +834,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
         path::resolve(gpath, true, hp);
       }
-      fill_statfs(mount_of(gpath), hp, gp<uint8_t>(a[1]));
+      Mount m = mount_of(gpath);
+      if (strcmp(m.on, "/") == 0 && is_macos_sealed_path(gpath))
+        m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
+      fill_statfs(m, hp, gp<uint8_t>(a[1]));
       *out = Sys::ok();
       return true;
     }

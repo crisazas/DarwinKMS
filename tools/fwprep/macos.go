@@ -52,7 +52,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 	}
 
 	macFills := map[string][]byte{
-		"serial-number":           []byte("C02MAC00DKMS\x00"),
+		"serial-number":           []byte("C02MAC00IDRD\x00"),
 		"mlb-serial-number":       []byte("C02MAC000000000AB\x00"),
 		"region-info":             []byte("LL/A\x00"),
 		"model-number":            []byte("MGN63\x00"),
@@ -403,7 +403,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		planes: 1,
 		id:     id.take(),
 		props: vDict{
-			{"IOPlatformSerialNumber", vStr("C02MAC00DKMS")},
+			{"IOPlatformSerialNumber", vStr("C02MAC00IDRD")},
 			{"IOPlatformUUID", vStr("6B0E3C9A-DAC0-4F2A-9C11-DAC000000001")},
 			{"model", vData(modelStr + "\x00")},
 			{"compatible", vData(compatBytes)},
@@ -590,7 +590,7 @@ if ARGV.include?("--daemon")
     out = ` + "`/bin/launchctl print gui/501/com.apple.Finder 2>/dev/null`" + `
     if out.include?("state = running")
       exec("/bin/launchctl", "asuser", "501", "/usr/bin/ruby",
-           "/Library/Application Support/DarwinKMS/desktop-init.rb", "--aqua")
+           "/Library/Application Support/iDroid/desktop-init.rb", "--aqua")
     end
     sleep 0.25
   end
@@ -621,11 +621,11 @@ end
 
 # LoginWindow renders DefaultAerial.jpg natively; host Desktop backdrop in Aqua user session.
 exit 0 if Process.uid == 0 && !ARGV.include?("--aqua")
-if File.exist?("/tmp/darwinkms-backdrop.pid")
-  old = File.read("/tmp/darwinkms-backdrop.pid").to_i
+if File.exist?("/tmp/idroid-backdrop.pid")
+  old = File.read("/tmp/idroid-backdrop.pid").to_i
   exit 0 if old > 1 && old != Process.pid && (Process.kill(0, old) rescue false)
 end
-File.write("/tmp/darwinkms-backdrop.pid", Process.pid.to_s) rescue nil
+File.write("/tmp/idroid-backdrop.pid", Process.pid.to_s) rescue nil
 
 objc = Fiddle.dlopen("/usr/lib/libobjc.A.dylib")
 Fiddle.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation")
@@ -670,7 +670,7 @@ msg1_i.call(win, sel_reg.call("setIgnoresMouseEvents:"), 1)
 msg1_i.call(win, sel_reg.call("setCollectionBehavior:"), 81)
 msg1_i.call(win, sel_reg.call("setHasShadow:"), 0)
 
-img_path = File.exist?("/Library/Application Support/DarwinKMS/wallpaper.jpg") ? "/Library/Application Support/DarwinKMS/wallpaper.jpg" : "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
+img_path = File.exist?("/Library/Application Support/iDroid/wallpaper.jpg") ? "/Library/Application Support/iDroid/wallpaper.jpg" : "/System/Library/Wallpapers/.default/DefaultAerial.jpg"
 img = msg1.call(
   msg0.call(get_cls.call("NSImage"), sel_reg.call("alloc")),
   sel_reg.call("initWithContentsOfFile:"),
@@ -771,6 +771,14 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.Siri.agent":                    true,
 	"com.apple.sirittsd":                      true,
 	"com.apple.SiriTTSTrainingAgent":          true,
+	"com.apple.sysextd":                       true,
+	"com.apple.mdmclient.daemon":              true,
+	"com.apple.mdmclient.daemon.runatboot":    true,
+	"com.apple.systemkeychain":                true,
+	"com.apple.metadata.mds":                  true,
+	"com.apple.metadata.mds.index":            true,
+	"com.apple.metadata.mds.scan":             true,
+	"com.apple.metadata.mds.spindump":         true,
 }
 
 func macJobProgram(job map[string]any) string {
@@ -840,8 +848,8 @@ func pruneMacLaunchd(root string) error {
 					}
 					if _, exists := le["com.apple.notifyd.matching"]; !exists {
 						le["com.apple.notifyd.matching"] = map[string]any{
-							"dev.darwinkms.notifyd.keep": map[string]any{
-								"Notification": "dev.darwinkms.notifyd.keep",
+							"dev.idroid.notifyd.keep": map[string]any{
+								"Notification": "dev.idroid.notifyd.keep",
 							},
 						}
 					}
@@ -852,11 +860,11 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 		}
-		lds["/System/Library/LaunchDaemons/com.darwinkms.display.plist"] = map[string]any{
-			"Label": "com.darwinkms.display",
+		lds["/System/Library/LaunchDaemons/dev.idroid.macos.display.plist"] = map[string]any{
+			"Label": "dev.idroid.macos.display",
 			"ProgramArguments": []any{
 				"/usr/bin/ruby",
-				"/Library/Application Support/DarwinKMS/desktop-init.rb",
+				"/Library/Application Support/iDroid/desktop-init.rb",
 				"--daemon",
 			},
 			"UserName":          "root",
@@ -955,13 +963,17 @@ func prepareMacOSData(root string) error {
 		"Users/Shared",
 		"Library/Keychains",
 		"Library/Preferences/FeatureFlags/Domain",
-		"Library/Application Support/DarwinKMS",
+		"Library/Application Support/iDroid",
 		"Volumes",
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			return err
 		}
+	}
+	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged.
+	for _, d := range []string{"", "System", "System/Library", "System/Library/xpc", "Library"} {
+		_ = os.Chmod(filepath.Join(root, d), 0o755)
 	}
 	for _, d := range []string{"private/tmp", "private/var/tmp"} {
 		_ = os.Chmod(filepath.Join(root, d), 0o777|os.ModeSticky)
@@ -1004,7 +1016,7 @@ func prepareMacOSData(root string) error {
 		}
 	}
 
-	salt := sha256.Sum256([]byte("darwinkms-macos-darwin-501"))
+	salt := sha256.Sum256([]byte("idroid-macos-darwin-501"))
 	const iterations = 40000
 	entropy := pbkdf2SHA512([]byte("darwin"), salt[:], iterations, 128)
 	shadowBytes, err := plist.Marshal(map[string]any{
@@ -1059,19 +1071,19 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 	sa := map[string]any{
-		"DidSeeAccessibility":       true,
-		"DidSeeActivationLock":      true,
-		"DidSeeAppearanceSetup":     true,
-		"DidSeeApplePaySetup":       true,
-		"DidSeeCloudSetup":          true,
-		"DidSeeIntelligence":        true,
-		"DidSeePrivacy":             true,
-		"DidSeeScreenTime":          true,
-		"DidSeeSiriSetup":           true,
-		"DidSeeTouchIDSetup":        true,
-		"LastSeenBuddyBuildVersion": "26B131",
+		"DidSeeAccessibility":         true,
+		"DidSeeActivationLock":        true,
+		"DidSeeAppearanceSetup":       true,
+		"DidSeeApplePaySetup":         true,
+		"DidSeeCloudSetup":            true,
+		"DidSeeIntelligence":          true,
+		"DidSeePrivacy":               true,
+		"DidSeeScreenTime":            true,
+		"DidSeeSiriSetup":             true,
+		"DidSeeTouchIDSetup":          true,
+		"LastSeenBuddyBuildVersion":   "26B131",
 		"LastSeenCloudProductVersion": "27.2.1",
-		"RunNonInteractive":         true,
+		"RunNonInteractive":           true,
 	}
 	if err := writePlist(filepath.Join(prefsDir, "com.apple.SetupAssistant.plist"), sa); err != nil {
 		return err
@@ -1151,23 +1163,23 @@ func prepareMacOSData(root string) error {
 
 	wpSrc := filepath.Join(root, "System/Library/Wallpapers/.default/DefaultAerial.jpg")
 	if _, err := os.Stat(wpSrc); err == nil {
-		_ = prescaleWallpaper(wpSrc, filepath.Join(root, "Library/Application Support/DarwinKMS/wallpaper.jpg"), 2340, 1080)
+		_ = prescaleWallpaper(wpSrc, filepath.Join(root, "Library/Application Support/iDroid/wallpaper.jpg"), 2340, 1080)
 	}
 
-	desktopScript := filepath.Join(root, "Library/Application Support/DarwinKMS/desktop-init.rb")
+	desktopScript := filepath.Join(root, "Library/Application Support/iDroid/desktop-init.rb")
 	if err := os.WriteFile(desktopScript, []byte(macDesktopInitRuby), 0o755); err != nil {
 		return err
 	}
 	desktopAgent := map[string]any{
-		"Label":                  "com.darwinkms.desktop",
+		"Label":                  "dev.idroid.macos.desktop",
 		"LimitLoadToSessionType": []string{"LoginWindow", "Aqua"},
 		"ProcessType":            "Interactive",
-		"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/DarwinKMS/desktop-init.rb"},
+		"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
 		"RunAtLoad":              true,
 		"StandardOutPath":        "/dev/null",
 		"StandardErrorPath":      "/dev/null",
 	}
-	if err := writeXMLPlist(filepath.Join(root, "System/Library/LaunchAgents/com.darwinkms.desktop.plist"), desktopAgent); err != nil {
+	if err := writeXMLPlist(filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"), desktopAgent); err != nil {
 		return err
 	}
 

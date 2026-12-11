@@ -517,13 +517,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = fileport_makefd(static_cast<uint32_t>(a[0]));
       return true;
     case B_csrctl:
-      if (loader::is_macos()) {
-        // Report SIP disabled on macOS guests (no SSV sealing / SF_RESTRICTED on host fs),
-        // so launchd accepts /System/Library/LaunchDaemons plists and PublishesEvents streams.
-        if (a[0] == 1 /*CSR_SYSCALL_GET_ACTIVE_CONFIG*/ && a[1] && a[2] >= 4) {
-          uint32_t cfg = 0x77;
-          memcpy(gp<uint8_t>(a[1]), &cfg, 4);
-        }
+      // Real XNU with SIP enabled: GET_ACTIVE_CONFIG (1) reports config=0 (all protections
+      // active); CHECK (0) and all other ops return EPERM.
+      if (a[0] == 1 /*CSR_SYSCALL_GET_ACTIVE_CONFIG*/ && a[1] && a[2] >= 4) {
+        uint32_t cfg = 0;
+        memcpy(gp<uint8_t>(a[1]), &cfg, 4);
         *out = Sys::ok(0);
       } else {
         *out = Sys::fail(d::EPERM_);  // all protections on

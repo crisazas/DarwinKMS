@@ -168,8 +168,30 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   return 0;
 }
 
+bool g_macos_ssv = false;
+
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
-  if (host_path && is_immutable_system_path(host_path)) return 0;
+  char fd_buf[4096];
+  const char* p = host_path;
+  if (!p && fd >= 0) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
+    if (n > 0) {
+      fd_buf[n] = 0;
+      p = fd_buf;
+    }
+  }
+  if (p && is_immutable_system_path(p)) {
+    // On macOS with SIP enabled, files on the sealed System volume (/System, /usr, /bin, /sbin)
+    // carry SF_RESTRICTED (0x00080000); launchd requires this flag when validating system plists.
+    if (g_macos_ssv && strncmp(p, "/dev", 4) != 0) {
+      const char* rel = p + path::root_len();
+      if (strncmp(rel, "/Applications", 13) != 0 && strncmp(rel, "/System/Volumes/Data", 20) != 0)
+        return 0x00080000u;  // SF_RESTRICTED
+    }
+    return 0;
+  }
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)

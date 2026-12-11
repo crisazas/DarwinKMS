@@ -452,12 +452,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.ports(&name, &disp, 1);
       return 0;
     }
-    case gen::MIG_mach_port_get_refs: {
-      uint32_t pname = arg<uint32_t>(rq, 0);
-      uint32_t refs = pname ? 1 : 0;
-      n = r.simple(KERN_SUCCESS, &refs, 4);
-      return 0;
-    }
     case gen::MIG__mach_make_memory_entry:
     case gen::MIG_mach_make_memory_entry_64: {
       // [parent port] size, offset, permission -> object_handle, size
