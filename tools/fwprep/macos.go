@@ -803,6 +803,10 @@ func pruneMacLaunchd(root string) error {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			// Preserve the firmware's activation daemon definition verbatim.
+			if label == "com.apple.mobileactivationd" {
+				continue
+			}
 			prog := macJobProgram(job)
 			if macDisabledDaemons[label] {
 				delete(lds, key)
@@ -873,11 +877,20 @@ func pruneMacLaunchd(root string) error {
 			if !strings.HasPrefix(key, "/System/Library/LaunchDaemons/") {
 				continue
 			}
+			base := filepath.Base(key)
+			if base == "com.apple.mobileactivationd.plist" {
+				if origBytes, err := os.ReadFile(filepath.Join(ldOrig, base)); err == nil {
+					if err := os.WriteFile(filepath.Join(ldDir, base), origBytes, 0o444); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			b, err := plist.Marshal(rawJob, plist.XMLFormat)
 			if err != nil {
 				continue
 			}
-			if err := os.WriteFile(filepath.Join(ldDir, filepath.Base(key)), b, 0o444); err != nil {
+			if err := os.WriteFile(filepath.Join(ldDir, base), b, 0o444); err != nil {
 				return err
 			}
 		}
