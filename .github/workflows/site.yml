@@ -3,10 +3,9 @@
 # site/CNAME) is set in the repository's Pages settings.
 name: Site
 
+# Note: Upstream's Site job publishes idroid.run to GitHub Pages, which is not enabled
+# in this fork. Kept as manual workflow_dispatch only.
 on:
-  push:
-    branches: [main]
-    paths: ['site/**', '.github/workflows/site.yml']
   workflow_dispatch:
 
 permissions:
