@@ -23,6 +23,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake n
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY kernel ./kernel
+COPY oneos/include ./oneos/include
 RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
  && cmake --build /build \
  && strip /build/ikernel
