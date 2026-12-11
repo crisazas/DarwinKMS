@@ -103,6 +103,7 @@
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
+    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, and use two fingers to right-click or scroll.\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
