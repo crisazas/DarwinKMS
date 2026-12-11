@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.darwinkms.panel;
 
 import android.app.Activity;
 import android.graphics.Color;
@@ -35,7 +35,7 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
-    static final String SITE = "https://idroid.run";
+    static final String SITE = "https://github.com/crisazas/DarwinKMS";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
 
     private Page page = Page.MAIN;
@@ -199,7 +199,7 @@ public final class SettingsActivity extends Activity {
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
         head.addView(icon, new LinearLayout.LayoutParams(dp(88), dp(88)));
-        TextView name = label(head, "iDroid", 24, WHITE);
+        TextView name = label(head, "DarwinKMS", 24, WHITE);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setPadding(0, dp(10), 0, 0);
         name.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -208,7 +208,7 @@ public final class SettingsActivity extends Activity {
 
         paragraph(getString(R.string.about_body));
         LinearLayout g = group(null);
-        row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
+        row(g, getString(R.string.about_site), "github.com/crisazas/DarwinKMS", v -> UpdateCheck.open(this, SITE));
         row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
         row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
         paragraph(getString(R.string.about_firmware));
@@ -338,7 +338,7 @@ public final class SettingsActivity extends Activity {
     /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
-        s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
+        s.append("- DarwinKMS: ").append(UpdateCheck.currentVersion(c)).append('\n');
         s.append("- Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" (").append(Build.DEVICE).append(")\n");
         if (Build.VERSION.SDK_INT >= 31) s.append("- SoC: ").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');

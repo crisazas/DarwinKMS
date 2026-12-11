@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# The demo: the Android app (dev.idroid.panel) runs iOS itself. It carries ikernel; the
+# The demo: the Android app (dev.darwinkms.panel) runs iOS itself. It carries ikernel; the
 # firmware lives in its data directory; opening the app boots launchd (up to SpringBoard)
 # and shows the phone's screen.
 #   scripts/demo.sh           # install the app, the firmware (first time), and open it
@@ -21,7 +21,7 @@ export IDROID_TARGET
 . scripts/device.sh
 dkill  # also a system started from the shell (scripts/run.sh): it would hold the panel's port
 [ "$1" = stop ] && exit 0
-adb install -r build/apk/idroid.apk >/dev/null
+adb install -r build/apk/darwinkms.apk >/dev/null
 . scripts/device.sh  # the package's path changes with every install
 # Android 12+ ends "phantom" child processes of apps beyond 32; a boot has about 210.
 adb shell "device_config set_sync_disabled_for_tests persistent; \

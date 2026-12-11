@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.darwinkms.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
@@ -31,7 +31,7 @@ import java.util.zip.ZipFile;
 final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
-    private static final String SOCKET = "@dev.idroid.panel.gpu";
+    private static final String SOCKET = "@dev.darwinkms.panel.gpu";
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";

@@ -152,7 +152,7 @@ jobs:
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
-          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          mkdir -p out && cp build/apk/darwinkms.apk "out/$NAME.apk"
           (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 

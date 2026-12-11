@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.darwinkms.panel;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -31,7 +31,7 @@ import java.util.Locale;
  * browser: Android installs it over this one (same signing key).
  */
 final class UpdateCheck {
-    static final String REPO = "tiann/iDroid";
+    static final String REPO = "crisazas/DarwinKMS";
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/latest";
     private static final String PREFS = "update", SKIPPED = "skipped", LATER = "later-version", LATER_UNTIL = "later-until";
     private static final long LATER_FOR = 24 * 3600 * 1000L;
@@ -169,7 +169,7 @@ final class UpdateCheck {
         h.setConnectTimeout(10_000);
         h.setReadTimeout(15_000);
         h.setRequestProperty("Accept", "application/vnd.github+json");
-        h.setRequestProperty("User-Agent", "iDroid/" + current);
+        h.setRequestProperty("User-Agent", "DarwinKMS/" + current);
         try {
             int code = h.getResponseCode();
             if (code != 200) throw new java.io.IOException("HTTP " + code);

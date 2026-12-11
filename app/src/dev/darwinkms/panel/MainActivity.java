@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.darwinkms.panel;
 
 import android.app.Activity;
 import android.os.Build;

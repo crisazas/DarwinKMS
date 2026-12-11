@@ -1,24 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Written by tools/gen_logo.py: the picture the boot animation ends on, in its colours. -->
+<!-- Original DarwinKMS launcher foreground: geometric display frame with layered KMS planes. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <group
-        android:translateX="54"
-        android:translateY="63.12"
-        android:scaleX="0.24"
-        android:scaleY="0.24">
-        <path android:strokeColor="#3DDC84" android:strokeWidth="8.4" android:strokeLineCap="round" android:pathData="M-40,-119L-56.4,-149.9M40,-119L56.4,-149.9" />
-        <path android:fillColor="#3DDC84" android:pathData="M-84,-52A84,84 0 0 1 84,-52Z" />
-        <path android:fillColor="#F5F5F7" android:pathData="M-45.8,-90A8.8,8.8 0 1 0 -28.2,-90A8.8,8.8 0 1 0 -45.8,-90ZM28.2,-90A8.8,8.8 0 1 0 45.8,-90A8.8,8.8 0 1 0 28.2,-90Z" />
-        <path android:fillColor="#3DDC84" android:pathData="M-84,-44L84,-44L84,40A34,34 0 0 1 50,74L-50,74A34,34 0 0 1 -84,40Z" />
-        <path android:fillColor="#3DDC84" android:pathData="M-116,-32A12,12 0 0 1 -92,-32L-92,28A12,12 0 0 1 -116,28ZM92,-32A12,12 0 0 1 116,-32L116,28A12,12 0 0 1 92,28Z" />
-        <group android:translateX="0" android:translateY="22" android:scaleX="0.47" android:scaleY="0.47">
-            <path android:fillColor="#F5F5F7" android:pathData="M0,-58C14,-58 22,-84 48,-84C80,-84 100,-52 100,-10C100,38 72,96 40,96C26,96 14,88 0,88C-14,88 -26,96 -40,96C-64.58,96 -86.79,61.79 -95.78,24.17A38,38 0 0 0 -96.08,-40.36C-88.78,-66.48 -71.68,-84 -48,-84C-22,-84 -14,-58 0,-58Z" />
-            <path android:fillColor="#F5F5F7" android:pathData="M-4,-52C-5,-80 -11,-98 -21,-110L-10,-117C0,-100 5,-80 5,-52Z" />
-            <path android:fillColor="#F5F5F7" android:pathData="M-1,-86C8,-106 32,-117 50,-113C43,-96 23,-80 -1,-86Z" />
-        </group>
-    </group>
+    <!-- Outer display bezel -->
+    <path
+        android:fillColor="#111827"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.5"
+        android:pathData="M28,28 L80,28 A8,8 0 0 1 88,36 L88,68 A8,8 0 0 1 80,76 L28,76 A8,8 0 0 1 20,68 L20,36 A8,8 0 0 1 28,28 Z" />
+    <!-- Layered KMS planes inside display -->
+    <path
+        android:fillColor="#1E3A5F"
+        android:pathData="M29,37 L63,37 A3,3 0 0 1 66,40 L66,61 A3,3 0 0 1 63,64 L29,64 A3,3 0 0 1 26,61 L26,40 A3,3 0 0 1 29,37 Z" />
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M43,43 L79,43 A3,3 0 0 1 82,46 L82,66 A3,3 0 0 1 79,69 L43,69 A3,3 0 0 1 40,66 L40,46 A3,3 0 0 1 43,43 Z" />
+    <!-- Crisp scanline bar -->
+    <path
+        android:strokeColor="#E0F2FE"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M46,56 L76,56" />
+    <!-- Minimal display stand -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M44,83 L64,83" />
 </vector>
