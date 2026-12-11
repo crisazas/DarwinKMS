@@ -171,4 +171,14 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <!-- Waydroid-style iOS App Launcher (AppLauncherActivity). -->
+    <string name="app_launcher_title">iOS Apps</string>
+    <string name="app_launcher_refresh">Refresh</string>
+    <string name="app_launcher_search">Filter apps…</string>
+    <string name="app_launcher_empty">No iOS app catalog yet. Tap Refresh to boot iOS and scan installed apps.</string>
+    <string name="app_launcher_count">%1$d iOS apps (tap to open, long-press to pin shortcut)</string>
+    <string name="app_launcher_refreshing">Starting iOS runtime and scanning apps…</string>
+    <string name="app_launcher_boot_failed">Could not start iOS runtime.</string>
+    <string name="app_launcher_pin_unsupported">Pinned shortcuts are not supported by this launcher.</string>
+
 </resources>

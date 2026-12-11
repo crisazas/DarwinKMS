@@ -184,7 +184,15 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            java.util.List<String> jobCmd = new java.util.ArrayList<>();
+            jobCmd.add(fwprep.getPath());
+            jobCmd.add("job");
+            jobCmd.add("-root");
+            jobCmd.add(root.getPath());
+            if (AppBridge.isAppModeEnabled(c)) {
+                jobCmd.add("-app-mode");
+            }
+            Process p = new ProcessBuilder(jobCmd)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();

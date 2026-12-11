@@ -51,6 +51,25 @@
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:screenOrientation="portrait" />
+        <activity
+            android:name=".AppLauncherActivity"
+            android:exported="true"
+            android:label="@string/app_launcher_title"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:taskAffinity="dev.idroid.panel.apps" />
+        <activity
+            android:name=".AppWindowActivity"
+            android:exported="true"
+            android:documentLaunchMode="intoExisting"
+            android:screenOrientation="unspecified"
+            android:windowSoftInputMode="adjustNothing|stateHidden"
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="idroid-app" />
+            </intent-filter>
+        </activity>
         <!-- The logs' archives, to the app they are shared with (LogShare). -->
         <provider
             android:name=".LogProvider"

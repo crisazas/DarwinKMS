@@ -115,11 +115,12 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
+      - name: Camera provider, speaker driver, IPA installer, app bridge and DNS bridge (iOS)
         run: |
           scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-installer.sh
+          scripts/build-appd.sh
           scripts/build-dns.sh
       - name: GPU library, Metal bundle, host
         env:

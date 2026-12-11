@@ -2,6 +2,17 @@
 <!-- The launcher's menu on the app's icon (a long press): the settings (SettingsActivity). -->
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
+        android:shortcutId="ios_apps"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/app_launcher_title"
+        android:shortcutLongLabel="@string/app_launcher_title">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.idroid.panel"
+            android:targetClass="dev.idroid.panel.AppLauncherActivity" />
+    </shortcut>
+    <shortcut
         android:shortcutId="settings"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"

@@ -362,16 +362,24 @@ var launchdCoreKeepLabels = map[string]bool{
 // on demand), and all other daemons lose eager RunAtLoad/KeepAlive/LaunchEvents while
 // keeping their MachServices intact so they still launch on demand.
 func pruneLaunchdCache(root string) error {
+	return pruneLaunchdCacheFor(root, false)
+}
+
+func pruneLaunchdCacheFor(root string, appMode bool) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
 	stampPath := filepath.Join(xpcDir, ".launchd.pruned")
+	wantStamp := launchdPruneVersion
+	if appMode {
+		wantStamp = launchdPruneVersion + "app-mode\n"
+	}
 
 	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
 		return nil
 	}
 	if _, err := os.Stat(origPath); err == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion {
+		if b, err := os.ReadFile(stampPath); err == nil && string(b) == wantStamp {
 			return nil
 		}
 	} else if os.IsNotExist(err) {
@@ -401,7 +409,7 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	watch := isWatch(root)
-	pruneLaunchdDocFor(doc, watch)
+	pruneLaunchdDocMode(doc, watch, appMode)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
@@ -415,7 +423,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeFileAtomic(cachePath, out); err != nil {
 		return fmt.Errorf("write launchd.plist: %w", err)
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -472,6 +480,10 @@ func disabledLabels(watch bool) []string {
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) {
+	pruneLaunchdDocMode(doc, watch, false)
+}
+
+func pruneLaunchdDocMode(doc map[string]any, watch, appMode bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
@@ -483,7 +495,8 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
+			eager := !appMode && launchdEagerLabels[label]
+			if launchdCoreKeepLabels[label] || eager || (watch && watchKeepLabels[label]) {
 				continue
 			}
 			if disabled[label] {
@@ -505,6 +518,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+const appdJobKey = "/System/Library/LaunchDaemons/dev.idroid.appd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
@@ -512,6 +526,17 @@ func installerJob() map[string]any {
 	return map[string]any{
 		"Label":            "dev.idroid.installd",
 		"ProgramArguments": []any{"/usr/libexec/idroid-installd"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
+
+func appdJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.appd",
+		"ProgramArguments": []any{"/usr/libexec/idroid-appd"},
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
@@ -562,6 +587,14 @@ func ownJobs(root string, lds map[string]any) bool {
 	want := installerJob()
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
 	lds[installerJobKey] = want
+	if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-appd")); err == nil {
+		appd := appdJob()
+		changed = changed || !reflect.DeepEqual(lds[appdJobKey], appd)
+		lds[appdJobKey] = appd
+	} else if os.IsNotExist(err) && lds[appdJobKey] != nil {
+		delete(lds, appdJobKey)
+		changed = true
+	}
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
@@ -587,6 +620,7 @@ func ownJobs(root string, lds map[string]any) bool {
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	appMode := fl.Bool("app-mode", false, "prune eager non-essential daemons for app-mode")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -598,7 +632,7 @@ func jobCmd(args []string) error {
 	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
 		return err
 	}
-	if err := pruneLaunchdCache(*root); err != nil {
+	if err := pruneLaunchdCacheFor(*root, *appMode); err != nil {
 		return err
 	}
 	if err := refreshWatchCachePatches(*root); err != nil {
