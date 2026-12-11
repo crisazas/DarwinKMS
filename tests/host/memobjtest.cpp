@@ -368,6 +368,42 @@ int main() {
     check(all_ok, "32x concurrent two-thread SIGSEGV first-access race succeeded");
   }
 
+  // 8. Concurrent first accesses to distinct remote mappings (4 threads x 32 iterations):
+  //    unrelated busy slots earlier in the table must not block or abort a later matching slot.
+  {
+    bool all_ok = true;
+    for (int iter = 0; iter < 32; ++iter) {
+      constexpr int kN = 4;
+      uint32_t ports[kN];
+      uint64_t vas[kN];
+      uint8_t tags[kN];
+      for (int k = 0; k < kN; ++k) {
+        uint64_t eid = 0;
+        tags[k] = static_cast<uint8_t>(0x80 + ((iter * kN + k) & 0x7f));
+        ports[k] = make_4page_entry(tags[k], &eid);
+        vas[k] = map_remote_4page(1, eid, PROT_READ);
+      }
+      std::atomic<int> ready{0};
+      std::atomic<bool> go{false};
+      RaceArgs args[kN];
+      pthread_t ths[kN];
+      for (int k = 0; k < kN; ++k) {
+        args[k] = {vas[k] + static_cast<uint64_t>(k) * vm::kPage,
+                   static_cast<uint8_t>(tags[k] + k), &ready, &go, false};
+        pthread_create(&ths[k], nullptr, race_reader_thread, &args[k]);
+      }
+      while (ready.load(std::memory_order_acquire) < kN) {}
+      go.store(true, std::memory_order_release);
+      for (int k = 0; k < kN; ++k) {
+        pthread_join(ths[k], nullptr);
+        if (!args[k].ok) all_ok = false;
+        unmap_backing(vas[k], 4 * vm::kPage);
+        ipc::port_deallocate(ports[k]);
+      }
+    }
+    check(all_ok, "32x concurrent 4-thread SIGSEGV first access on distinct remote mappings");
+  }
+
   cleanup_dir(path::g_shm_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
