@@ -437,7 +437,9 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 }
 
 void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
-  if (g_need_reap_children.exchange(false, std::memory_order_acq_rel)) {
+  if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
+      (g_sigchld_autoreap.load(std::memory_order_acquire) &&
+       !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
     proc::reap_auto_reaped_children();
   }
   if (!th) return;
@@ -1156,20 +1158,19 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
             if (autoreap) g_need_reap_children.store(true, std::memory_order_release);
             // Never forward SIG_IGN or SA_NOCLDWAIT on SIGCHLD to Linux: kernel auto-reaping
             // would bypass ikernel's waitpid cleanup and leak shared Proc table slots.
-            if (new_act.handler == 0 && !autoreap) {
+            // When SIGCHLD is not caught by the guest (SIG_DFL, SIG_IGN, or SIG_DFL|SA_NOCLDWAIT),
+            // keep Linux SIG_DFL so exiting children never interrupt blocking syscalls (read,
+            // poll, select, pselect, nanosleep, ...) with EINTR; ikernel reaps zombies internally.
+            if (!caught) {
               sa.sa_handler = SIG_DFL;
               if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
               sigaction(lsig, &sa, nullptr);
-            } else if (autoreap || caught) {
+            } else {
               sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
               sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-              // When SIGCHLD is not caught by the guest (SIG_IGN or SIG_DFL|SA_NOCLDWAIT),
-              // keep Linux SA_RESTART so our internal autoreap handler never interrupts
-              // blocking guest syscalls with a spurious EINTR.
-              if (!caught) sa.sa_flags |= SA_RESTART;
               if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
               if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
-              if (caught) apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
+              apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
               sigaction(lsig, &sa, nullptr);
             }
           } else if (new_act.handler == 0 || new_act.handler == 1) {
@@ -1236,7 +1237,9 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   apply_darwin_mask_to_sigset(dmask, &lmask);
 
   for (;;) {
-    if (g_need_reap_children.exchange(false, std::memory_order_acq_rel)) {
+    if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
+        (g_sigchld_autoreap.load(std::memory_order_acquire) &&
+         !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
       proc::reap_auto_reaped_children();
     }
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;

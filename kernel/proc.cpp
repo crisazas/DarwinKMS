@@ -88,6 +88,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
 };
 
@@ -379,6 +380,8 @@ void on_exit(int status) {
     shm::Hold h(g->lock);
     self().status = status;
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
+    if (Proc* parent = by_pid(self().ppid))
+      __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
   }
   shm::wake_all(&g->events);
   torch::on_process_exit();
@@ -1196,6 +1199,10 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid) {
   return -1;
 }
 
+bool take_child_exited() {
+  return g && __atomic_exchange_n(&self().child_exited, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
 void reap_auto_reaped_children() {
   int st = 0;
   for (;;) {
@@ -1222,7 +1229,8 @@ void reap_auto_reaped_children() {
 
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
-  if (guest_sigchld_autoreap()) reap_auto_reaped_children();
+  const bool autoreap = guest_sigchld_autoreap();
+  if (autoreap) reap_auto_reaped_children();
   int32_t gpid = static_cast<int32_t>(a[0]);
   pid_t hpid = -1;
   if (gpid > 0) {
@@ -1232,35 +1240,38 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     hpid = p->host_pid;
   }
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
-  int st = 0;
-  pid_t r;
-  do {
-    r = waitpid(hpid, &st, options);
-    if (r < 0 && errno == EINTR && guest_signal_has_pending(c.th))
-      return trap::Sys::fail(d::EINTR_);
-  } while (r < 0 && errno == EINTR);
-  if (r < 0) return trap::Sys::fail(d::err(errno));
-  if (r == 0) return trap::Sys::ok(0);
-  int32_t out_pid = 0;
-  int reap_task = -1;
-  {
-    shm::Hold h(g->lock);
-    Proc* p = by_host_pid(r);
-    if (p) {
-      out_pid = p->pid;
-      if (WIFEXITED(st) || WIFSIGNALED(st)) {
-        p->exited = true;
-        p->used = false;
-        reap_task = take_task(*p);
+  for (;;) {
+    int st = 0;
+    pid_t r;
+    do {
+      r = waitpid(hpid, &st, options);
+      if (r < 0 && errno == EINTR && guest_signal_has_pending(c.th))
+        return trap::Sys::fail(d::EINTR_);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return trap::Sys::fail(d::err(errno));
+    if (r == 0) return trap::Sys::ok(0);
+    int32_t out_pid = 0;
+    int reap_task = -1;
+    {
+      shm::Hold h(g->lock);
+      Proc* p = by_host_pid(r);
+      if (p) {
+        out_pid = p->pid;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          p->exited = true;
+          p->used = false;
+          reap_task = take_task(*p);
+        }
       }
     }
+    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
+    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
+    int dst = wait_status_to_darwin(st);
+    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
+    if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+    return trap::Sys::ok(static_cast<uint64_t>(out_pid));
   }
-  if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
-  if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
-  int dst = wait_status_to_darwin(st);
-  if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
-  if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
-  return trap::Sys::ok(static_cast<uint64_t>(out_pid));
 }
 
 // kill(pid, signum, posix)
