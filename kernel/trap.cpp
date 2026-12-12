@@ -109,7 +109,7 @@ void dispatch(ucontext_t* uc) {
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
-  if (n == gen::B_sigreturn) {
+  if (__builtin_expect(n == gen::B_sigreturn, 0)) {
     int err = 0;
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
@@ -133,33 +133,33 @@ void dispatch(ucontext_t* uc) {
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
-  if (c.th && r.err == darwin::EINTR_) {
-    switch (n) {
-      case gen::B_read: case gen::B_read_nocancel:
-      case gen::B_write: case gen::B_write_nocancel:
-      case gen::B_pread: case gen::B_pread_nocancel:
-      case gen::B_pwrite: case gen::B_pwrite_nocancel:
-      case gen::B_readv: case gen::B_readv_nocancel:
-      case gen::B_writev: case gen::B_writev_nocancel:
-      case gen::B_wait4: case gen::B_wait4_nocancel:
-      case gen::B_accept: case gen::B_accept_nocancel:
-      case gen::B_recvfrom: case gen::B_recvfrom_nocancel:
-      case gen::B_recvmsg: case gen::B_recvmsg_nocancel:
-      case gen::B_sendto: case gen::B_sendto_nocancel:
-      case gen::B_sendmsg: case gen::B_sendmsg_nocancel:
-      case gen::B_flock:
-        c.th->restart_pc = uc->uc_mcontext.pc - 4;
-        c.th->restart_x0 = orig_x0;
-        c.th->restart_x16 = orig_x16;
-        c.th->restart_pstate = orig_pstate;
-        c.th->can_restart = 1;
-        break;
-      default:
-        break;
-    }
-  }
   constexpr uint64_t kCarry = 1ull << 29;
-  if (r.err) {
+  if (__builtin_expect(r.err != 0, 0)) {
+    if (__builtin_expect(r.err == darwin::EINTR_ && c.th != nullptr, 0)) {
+      switch (n) {
+        case gen::B_read: case gen::B_read_nocancel:
+        case gen::B_write: case gen::B_write_nocancel:
+        case gen::B_pread: case gen::B_pread_nocancel:
+        case gen::B_pwrite: case gen::B_pwrite_nocancel:
+        case gen::B_readv: case gen::B_readv_nocancel:
+        case gen::B_writev: case gen::B_writev_nocancel:
+        case gen::B_wait4: case gen::B_wait4_nocancel:
+        case gen::B_accept: case gen::B_accept_nocancel:
+        case gen::B_recvfrom: case gen::B_recvfrom_nocancel:
+        case gen::B_recvmsg: case gen::B_recvmsg_nocancel:
+        case gen::B_sendto: case gen::B_sendto_nocancel:
+        case gen::B_sendmsg: case gen::B_sendmsg_nocancel:
+        case gen::B_flock:
+          c.th->restart_pc = uc->uc_mcontext.pc - 4;
+          c.th->restart_x0 = orig_x0;
+          c.th->restart_x16 = orig_x16;
+          c.th->restart_pstate = orig_pstate;
+          c.th->can_restart = 1;
+          break;
+        default:
+          break;
+      }
+    }
     x[0] = static_cast<uint64_t>(r.err);
     uc->uc_mcontext.pstate |= kCarry;
   } else {
