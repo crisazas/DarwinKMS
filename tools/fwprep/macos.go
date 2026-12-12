@@ -1171,9 +1171,17 @@ func ensureMacFramebufferPrefs(root string) error {
 			return err
 		}
 		dict := map[string]any{}
-		if raw, err := os.ReadFile(dst); err == nil && len(raw) > 0 {
+		raw, err := os.ReadFile(dst)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return fmt.Errorf("read %s: %w", p, err)
+			}
+		} else {
 			var existing map[string]any
-			if _, uerr := plist.Unmarshal(raw, &existing); uerr == nil && existing != nil {
+			if _, err := plist.Unmarshal(raw, &existing); err != nil {
+				return fmt.Errorf("decode %s: %w", p, err)
+			}
+			if existing != nil {
 				dict = existing
 			}
 		}
