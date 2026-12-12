@@ -44,11 +44,29 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
+    private final BootDiagnostics diagnostics = new BootDiagnostics();
+
+    @Override protected void onStart() {
+        super.onStart();
+        diagnostics.resume();
+    }
+
+    @Override protected void onStop() {
+        diagnostics.pause();
+        super.onStop();
+    }
     private boolean checking, collecting;
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        InstallActivity.picked(this, request, result, data);
+    }
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        WindowBrightness.apply(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
@@ -140,25 +158,68 @@ public final class SettingsActivity extends Activity {
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
-        for (Device d : Device.values()) {
-            boolean now = d == Device.current(this);
+        Device current = Device.current(this);
+        for (Device d : Device.listed()) {
+            boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if (Device.current(this) == Device.WATCH) {
+        if (current.ios()) {
+            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
+                    v -> InstallActivity.pick(this));
+            row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
+                    v -> { Installer.recover(this); InstallHistory.show(this); });
+        }
+        if (current == Device.PHONE && MainActivity.hasPip(this)) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.PIP, false);
+            row(g, getString(R.string.settings_pip), getString(on ? R.string.settings_pip_on : R.string.settings_pip_off),
+                    v -> { prefs.edit().putBoolean(MainActivity.PIP, !on).apply(); render(); });
+        }
+        if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
             row(g, getString(R.string.settings_watch_charger),
                     getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
                     v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
         }
+        g = group(getString(R.string.panel_brightness));
+        android.widget.SeekBar brightness = new android.widget.SeekBar(this);
+        android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
+        follow.setTextColor(Color.WHITE);
+        follow.setPadding(dp(16), 0, dp(16), 0);
+        follow.setMinHeight(dp(48));
+        brightness.setMinimumHeight(dp(48));
+        g.addView(follow);
+        g.addView(brightness);
+        if (Gpu.carriesTurnip(this)) {
+            Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+            row(group(null), getString(R.string.settings_turnip_mode),
+                    getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
+        }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private void chooseTurnipMode(Gpu.TurnipMode current) {
+        Gpu.TurnipMode[] modes = Gpu.TurnipMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.settings_turnip_mode)
+                .setSingleChoiceItems(labels, current.ordinal(), (dialog, which) -> {
+                    modes[which].save(this);
+                    dialog.dismiss();
+                    render();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     /**

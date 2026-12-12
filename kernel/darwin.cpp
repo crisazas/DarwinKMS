@@ -283,6 +283,13 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
+  // WebKit counts a body once while its Blobs entry has at least one record link.
+  if (host_path && st.st_nlink && S_ISREG(st.st_mode) && strstr(host_path, "/Blobs/.idroid/")) {
+    uint32_t links;
+    ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
+                        : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
+    if (n == sizeof links) st.st_nlink = links;
+  }
   if (!need_owner && !need_mode) return;
   if (host_path && is_immutable_system_path(host_path)) {
     if (need_owner) st.st_uid = st.st_gid = 0;

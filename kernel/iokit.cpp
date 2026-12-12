@@ -46,6 +46,14 @@ uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 
 namespace {
+std::atomic<bool>* g_panel_on;
+}
+
+void init_panel_power() {
+  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
+  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+}
+namespace {
 
 // Whether this process has met `key` before: for a diagnostic that says the same thing each
 // time it is asked. (No lock: a fork may come at any moment. With no room left: no.)
@@ -69,6 +77,8 @@ using mig::Request;
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
+constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
+constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
@@ -78,7 +88,6 @@ constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrap
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
 #define kPanelHeight (g_panel_height ? g_panel_height : identity::get().panel_height)
 #define kPanelPpi (g_panel_ppi ? g_panel_ppi : identity::get().panel_ppi)
-bool g_panel_on = true;  // as iBoot leaves it, showing the logo
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
@@ -532,32 +541,112 @@ bool conforms(const Node& n, const std::string& cls);
 // IOResources, its provider (IONetworkingFamily matches it there).
 void add_network_stack() {
   int resources = -1;
+  int platform = -1;
+  bool have_stack = false;
+  bool have_iface = false;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (g_nodes[i].cls == "IONetworkStack") return;
+    if (g_nodes[i].cls == "IONetworkStack") have_stack = true;
+    if (g_nodes[i].cls == "IONetworkInterface") have_iface = true;
     if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
-  if (resources < 0) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
-  Node n;
-  n.name = n.cls = "IONetworkStack";
-  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
-  n.props.dict = {{"IOClass", str("IONetworkStack")},
-                  {"IOProviderClass", str("IOResources")},
-                  {"IOMatchCategory", str("IONetworkStack")},
-                  {"IOUserClientClass", str("IONetworkStackUserClient")}};
-  n.parent = resources;
-  g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
+  auto num = [](uint64_t x, uint32_t bits = 64) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = bits;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto bytes = [](const uint8_t* p, size_t n) {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(p), n);
+    return v;
+  };
+  if (!have_stack && resources >= 0) {
+    Node n;
+    n.name = n.cls = "IONetworkStack";
+    n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.props.dict = {{"IOClass", str("IONetworkStack")},
+                    {"IOProviderClass", str("IOResources")},
+                    {"IOMatchCategory", str("IONetworkStack")},
+                    {"IOUserClientClass", str("IONetworkStackUserClient")}};
+    n.parent = resources;
+    g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  }
+  if (!have_iface && platform >= 0) {
+    // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
+    // IOService parents: interface (IOEthernetInterface "en0") -> controller
+    // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
+    // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
+    static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    int bus_idx = static_cast<int>(g_nodes.size());
+    Node bus;
+    bus.name = "idroid-net";
+    bus.cls = "IOService";
+    bus.chain = {"IOService", "IORegistryEntry", "OSObject"};
+    bus.id = ++top;
+    bus.planes = 1;
+    bus.props.t = Value::kDict;
+    bus.props.dict = {{"name", str("ethernet")}};
+    bus.parent = platform;
+    g_nodes[platform].children.push_back(bus_idx);
+    g_nodes.push_back(std::move(bus));
+
+    int ctl_idx = static_cast<int>(g_nodes.size());
+    Node ctl;
+    ctl.name = ctl.cls = "IOEthernetController";
+    ctl.chain = {"IOEthernetController", "IONetworkController", "IOService", "IORegistryEntry", "OSObject"};
+    ctl.id = ++top;
+    ctl.planes = 1;
+    ctl.props.t = Value::kDict;
+    ctl.props.dict = {{"IOClass", str("IOEthernetController")},
+                      {"IOProviderClass", str("IOService")},
+                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOBuiltin", flag(true)}};
+    ctl.parent = bus_idx;
+    g_nodes[bus_idx].children.push_back(ctl_idx);
+    g_nodes.push_back(std::move(ctl));
+
+    int if_idx = static_cast<int>(g_nodes.size());
+    Node iface;
+    iface.name = "en0";
+    iface.cls = "IOEthernetInterface";
+    iface.chain = {"IOEthernetInterface", "IONetworkInterface", "IOService", "IORegistryEntry", "OSObject"};
+    iface.id = ++top;
+    iface.planes = 1;
+    iface.props.t = Value::kDict;
+    iface.props.dict = {{"IOClass", str("IOEthernetInterface")},
+                        {"IOProviderClass", str("IOEthernetController")},
+                        {"BSD Name", str("en0")},
+                        {"IOInterfaceNamePrefix", str("en")},
+                        {"IOInterfaceUnit", num(0)},
+                        {"IOInterfaceType", num(6)},
+                        {"IOBuiltin", flag(true)},
+                        {"IOPrimaryInterface", flag(true)},
+                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+    iface.parent = ctl_idx;
+    g_nodes[ctl_idx].children.push_back(if_idx);
+    g_nodes.push_back(std::move(iface));
+  }
 }
 
 // The SMC's keys endpoint, which every device has and the firmware's daemons open without
@@ -878,6 +967,76 @@ void add_haptics() {
   n.parent = parent;
   g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
   g_nodes.push_back(std::move(n));
+}
+
+Value make_num(uint64_t n, uint32_t bits = 64) {
+  Value v;
+  v.t = Value::kNumber;
+  v.num = n;
+  v.bits = bits;
+  return v;
+}
+
+void set_prop(Value& dict, const char* key, Value val) {
+  if (dict.t != Value::kDict) dict.t = Value::kDict;
+  for (auto& kv : dict.dict) {
+    if (kv.first == key) {
+      kv.second = std::move(val);
+      return;
+    }
+  }
+  dict.dict.emplace_back(key, std::move(val));
+}
+
+void sync_display_timing() {
+  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
+  auto find_mut = [](Value& dict, const char* key) -> Value* {
+    if (dict.t != Value::kDict) return nullptr;
+    for (auto& kv : dict.dict)
+      if (kv.first == key) return &kv.second;
+    return nullptr;
+  };
+  const uint32_t w = kPanelWidth;
+  const uint32_t h = kPanelHeight;
+  const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
+  const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
+  for (auto& n : g_nodes) {
+    if (n.cls != "IOMobileFramebufferShim") continue;
+    Value* timings = find_mut(n.props, "TimingElements");
+    if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
+    Value& elem = timings->arr[0];
+    if (g_panel_width && g_panel_height) {
+      if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
+        set_prop(*ha, "Active", make_num(w, 32));
+        set_prop(*ha, "Total", make_num(w + 80, 32));
+      }
+      if (Value* va = find_mut(elem, "VerticalAttributes")) {
+        set_prop(*va, "Active", make_num(h, 32));
+        set_prop(*va, "Total", make_num(h + 60, 32));
+      }
+      set_prop(n.props, "IOFBTransform", make_num(w > h ? 0 : 3, 32));
+      if (Value* da = find_mut(n.props, "DisplayAttributes")) {
+        if (Value* pa = find_mut(*da, "ProductAttributes")) {
+          uint32_t w_cm = std::max(1u, static_cast<uint32_t>((uint64_t)w * 254 / (ppi * 100)));
+          uint32_t h_cm = std::max(1u, static_cast<uint32_t>((uint64_t)h * 254 / (ppi * 100)));
+          set_prop(*pa, "MaxHorizontalImageSize", make_num(w_cm, 32));
+          set_prop(*pa, "MaxVerticalImageSize", make_num(h_cm, 32));
+        }
+      }
+    }
+    if (hz) {
+      uint64_t rate16 = static_cast<uint64_t>(hz) << 16;
+      if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
+        set_prop(*ha, "SyncRate", make_num(rate16, 32));
+        set_prop(*ha, "PreciseSyncRate", make_num(rate16, 32));
+      }
+      if (Value* va = find_mut(elem, "VerticalAttributes")) {
+        set_prop(*va, "SyncRate", make_num(rate16, 32));
+        set_prop(*va, "PreciseSyncRate", make_num(rate16, 32));
+      }
+      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
+    }
+  }
 }
 
 // The disk's size is the phone's storage, where the files are: statfs answers that storage's
@@ -1265,6 +1424,8 @@ bool prop_bytes(const Value& v, std::string* out) {
     case Value::kData: *out = v.s; return true;
     case Value::kString: *out = v.s; out->push_back(0); return true;
     case Value::kNumber: out->assign(reinterpret_cast<const char*>(&v.num), v.bits <= 32 ? 4 : 8); return true;
+    // OSBoolean's bytes: "Yes" or "No" with the NUL, as XNU makes them.
+    case Value::kBool: out->assign(v.b ? "Yes\0" : "No\0", v.b ? 4 : 3); return true;
     default: return false;
   }
 }
@@ -1321,8 +1482,10 @@ void front_unlock() {
 std::atomic<bool> g_front_on_host{false};
 
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
-// reads the surface no more.
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr) {
+// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
+// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
+void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
+             uint64_t since_ns = 0) {
   if (copied) *copied = false;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
@@ -1362,7 +1525,8 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   }
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied);
+  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
 }
@@ -1384,7 +1548,7 @@ struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
   std::vector<SwapEvent> waits, signals;
-  uint64_t queued_ms = 0;  // when SwapEnd gave it (--log frames)
+  uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
 };
 // How long a swap waits for its picture before it is shown as it is.
@@ -1395,11 +1559,12 @@ std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
 
-uint64_t frames_now_ms() {
+uint64_t frames_now_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
+uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
@@ -1463,8 +1628,8 @@ void* show_swaps(void*) {
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
     bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied);
-    if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ms);
+    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -1520,7 +1685,7 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  swap.queued_ms = frames_now_ms();
+  swap.queued_ns = frames_now_ns();
   g_swaps.push_back(std::move(swap));
   g_swaps_changed.notify_all();
 }
@@ -2664,9 +2829,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
-      if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
-      if (bytes.size() > cap) bytes.resize(cap);
+      if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
+      // Too small a buffer gets nothing, as XNU copies nothing into it and says so.
+      if (bytes.size() > cap) { out.ret = kIOReturnIPCError; return true; }
       out.inband(bytes.data(), static_cast<uint32_t>(bytes.size()));
       return true;
     }
@@ -3065,15 +3232,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
-          g_panel_on = scalars[0] != 0;
-          host_hw::set_panel_power(g_panel_on);
-          hostlink::power(g_panel_on);
-          if (!g_panel_on) swaps_blank();
+          const bool on = scalars[0] != 0;
+          g_panel_on->store(on, std::memory_order_release);
+          host_hw::set_panel_power(on);
+          hostlink::power(on);
+          if (!on) swaps_blank();
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on;
+          oscal[0] = g_panel_on->load(std::memory_order_acquire);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;

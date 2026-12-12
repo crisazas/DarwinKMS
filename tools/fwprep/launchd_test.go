@@ -107,6 +107,9 @@ func TestDNSJob(t *testing.T) {
 		if installed && job["MachServices"].(map[string]any)[service] != true {
 			t.Fatal("bridge did not claim DNS-SD")
 		}
+		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
+			t.Fatalf("bridge does not start with the system: %#v", job)
+		}
 	}
 }
 
@@ -297,6 +300,32 @@ func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
 			t.Errorf("%s cache=%v: stamp %q, want %q", c.product, c.cache, got, c.want)
 		}
 	}
+
+	// macOS roots refresh cache patches under System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld.
+	for _, hasCache := range []bool{false, true} {
+		root := mk("macOS", false)
+		if hasCache {
+			dir := filepath.Join(root, "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), make([]byte, 4096), 0o555); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			if err := refreshMacCachePatches(root); err != nil {
+				t.Fatalf("macOS cache=%v: %v", hasCache, err)
+			}
+		}
+		want := ""
+		if hasCache {
+			want = macCachePatchVersion
+		}
+		if got := stamp(root); got != want {
+			t.Errorf("macOS cache=%v: stamp %q, want %q", hasCache, got, want)
+		}
+	}
 }
 
 // What a cache's patches replaced is kept beside it, for the cache it was taken from; a word
@@ -434,5 +463,40 @@ func TestLocationdIsThePhonesAlone(t *testing.T) {
 		if _, off := disabled["com.apple.locationd"]; off != watch {
 			t.Errorf("watch %t: locationd disabled %t", watch, off)
 		}
+	}
+}
+
+// sharingd is not disabled: it serves the share sheet's activity list, and an old root that
+// has it disabled gets it back.
+func TestSharingdServesTheShareSheet(t *testing.T) {
+	for _, l := range launchdDisabledLabels {
+		if l == "com.apple.sharingd" {
+			t.Fatal("sharingd is in launchdDisabledLabels")
+		}
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{"com.apple.sharingd": true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, off := disabled["com.apple.sharingd"]; off {
+		t.Error("sharingd still disabled on a root that had it so")
 	}
 }

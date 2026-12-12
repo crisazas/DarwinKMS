@@ -15,12 +15,12 @@
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <media/NdkImageReader.h>
+#include <reims_vgpu.h>
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,25 +41,8 @@ class DisplayOut {
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
-    uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
-    if (getenv("ONEOS_LINEAR_DISPLAY")) {
-      usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-              AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
-    }
-    media_status_t r = AImageReader_newWithUsage(static_cast<int32_t>(width), static_cast<int32_t>(height),
-                                                 AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader_);
-    if (r != AMEDIA_OK || !reader_) {
-      say_("the display: no image reader (%d)", r);
-      return false;
-    }
-    AImageReader_ImageListener listener = {this, [](void* ctx, AImageReader*) {
-                                             static_cast<DisplayOut*>(ctx)->image_available();
-                                           }};
-    AImageReader_setImageListener(reader_, &listener);
-    if (AImageReader_getWindow(reader_, &window_) != AMEDIA_OK || !window_) {
-      say_("the display: the image reader has no window");
-      return false;
-    }
+    reader_ = make_reader(&window_);
+    if (!reader_) return false;
     std::thread([this] { link_loop(); }).detach();
     return true;
   }
@@ -71,7 +54,7 @@ class DisplayOut {
   // Whether the app shows what is presented now.
   bool showing() {
     std::lock_guard<std::mutex> hold(lock_);
-    return link_ >= 0 && showing_;
+    return link_ >= 0 && showing_ && !retired_;
   }
 
   // A second's count, for the log: frames sent, and since the start.
@@ -85,29 +68,82 @@ class DisplayOut {
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
 
+  AImageReader* make_reader(ANativeWindow** window) {
+    uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    if (getenv("ONEOS_LINEAR_DISPLAY")) {
+      usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+              AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+    }
+    AImageReader* reader = nullptr;
+    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+                                                      AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
+    if (result != AMEDIA_OK || !reader) {
+      say_("the display: no image reader (%d)", result);
+      return nullptr;
+    }
+    AImageReader_ImageListener listener = {this, [](void* ctx, AImageReader* source) {
+                                             static_cast<DisplayOut*>(ctx)->image_available(source);
+                                           }};
+    if (AImageReader_getWindow(reader, window) != AMEDIA_OK || !*window ||
+        AImageReader_setImageListener(reader, &listener) != AMEDIA_OK) {
+      say_("the display: cannot set up the image reader");
+      AImageReader_delete(reader);
+      return nullptr;
+    }
+    return reader;
+  }
+
+  // The old images are still acquired. Once the window thread has destroyed its
+  // producer, deleting that reader cannot return them to a live swapchain.
+  bool replace_reader() {
+    ANativeWindow* next_window = nullptr;
+    AImageReader* next = make_reader(&next_window);
+    if (!next) return false;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      next_reader_ = next;
+    }
+    const bool replaced = rvg_android_replace_native_window(next_window);
+    AImageReader* discard = next;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      next_reader_ = nullptr;
+      if (replaced) {
+        discard = reader_;
+        reader_ = next;
+        held_.clear();  // AImageReader_delete also deletes each acquired image.
+        retired_ = false;
+      }
+    }
+    AImageReader_delete(discard);
+    return replaced;
+  }
+
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
 
   // The reader's thread: a frame the library presented.
-  void image_available() {
+  void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
-    if (held_.size() == kImages) {
+    if (source == reader_ && held_.size() == kImages) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages; });
+      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
     }
+    // The new producer may draw before the replacement call returns. Drain its
+    // frames while there is no link. Never acquire from the retired reader.
+    if (source != next_reader_ && (source != reader_ || retired_)) return;
     AImage* image = nullptr;
     int fence = -1;
-    media_status_t r = AImageReader_acquireNextImageAsync(reader_, &image, &fence);
+    media_status_t r = AImageReader_acquireNextImageAsync(source, &image, &fence);
     if (r != AMEDIA_OK || !image) {
       if (++failures_ <= 5) say_("the display: no image of a presented frame (%d)", r);
       return;
     }
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
-      if (fence >= 0) close(fence);
-      AImage_delete(image);
+      AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
     }
@@ -126,7 +162,8 @@ class DisplayOut {
     const uint32_t seq = ++seq_;
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
-                         fence >= 0 ? 1u : 0u};
+                         (fence >= 0 ? kDisplayAcquireFence : 0u) |
+                             (release_fences_ ? kDisplayReleaseFences : 0u)};
       iovec iov = {&p, sizeof p};
       msghdr msg = {};
       msg.msg_iov = &iov;
@@ -143,12 +180,14 @@ class DisplayOut {
       }
       ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
     }
-    if (fence >= 0) close(fence);
     if (!ok) {
-      AImage_delete(image);
+      // An IDBF header may have arrived without its handle. Restart the packet stream.
+      shutdown(link_, SHUT_RDWR);
+      AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
     }
+    if (fence >= 0) close(fence);
     held_[seq] = image;
     ++frames_;
     const double t = now();
@@ -161,108 +200,120 @@ class DisplayOut {
     }
   }
 
-  void forget_link() {  // lock_ held
-    for (auto& [seq, image] : held_) AImage_delete(image);
-    held_.clear();
-    image_released_.notify_one();
-    sent_.clear();
-    showing_ = false;
-  }
-
-  // The display peer, for as long as it lives, again and again: the app/DRM host may come and go.
-  // When relay_ begins with '@' (e.g. "@idroid-display"), connect directly to the abstract
-  // AF_UNIX SEQPACKET socket without spawning an external relay process.
+  // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
     for (;;) {
-      int fd = -1;
-      pid_t pid = -1;
-      if (!relay_.empty() && relay_[0] == '@') {
-        fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
-          say_("the display: no abstract socket (%s)", strerror(errno));
-          return;
-        }
-        struct sockaddr_un sa{};
-        sa.sun_family = AF_UNIX;
-        const size_t n = relay_.size() - 1;
-        if (n == 0 || n >= sizeof(sa.sun_path) - 1) {
-          close(fd);
-          say_("the display: invalid abstract socket name (%s)", relay_.c_str());
-          return;
-        }
-        memcpy(sa.sun_path + 1, relay_.data() + 1, n);
-        const socklen_t len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + n);
-        if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), len) != 0) {
-          close(fd);
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
-          continue;
-        }
-      } else {
-        int sv[2];
-        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
-          say_("the display: no socket pair (%s)", strerror(errno));
-          return;
-        }
-        const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
-        pid = fork();
-        if (pid == 0) {
-          fcntl(sv[1], F_SETFD, 0);
-          for (int i = 3; i < 1024; ++i)
-            if (i != sv[1]) close(i);
-          execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
-          _exit(127);
-        }
-        close(sv[1]);
-        if (pid < 0) {
-          close(sv[0]);
-          say_("the display: no relay (%s)", strerror(errno));
-          return;
-        }
-        fd = sv[0];
+      int sv[2];
+      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+        say_("the display: no socket pair (%s)", strerror(errno));
+        return;
+      }
+      const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
+      const pid_t pid = fork();
+      if (pid == 0) {
+        fcntl(sv[1], F_SETFD, 0);
+        for (int fd = 3; fd < 1024; ++fd)
+          if (fd != sv[1]) close(fd);
+        execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+      }
+      close(sv[1]);
+      if (pid < 0) {
+        close(sv[0]);
+        say_("the display: no relay (%s)", strerror(errno));
+        return;
       }
       {
         std::lock_guard<std::mutex> hold(lock_);
-        link_ = fd;
+        link_ = sv[0];
       }
       for (;;) {
         DisplayPacket p;
+        iovec iov = {&p, sizeof p};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+        msghdr msg = {};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof control;
         ssize_t n;
-        do n = recv(fd, &p, sizeof p, 0);
+        do n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
         while (n < 0 && errno == EINTR);
-        if (n != static_cast<ssize_t>(sizeof p)) break;
+        int fence = -1;
+        size_t descriptors = 0;
+        for (cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr; c; c = CMSG_NXTHDR(&msg, c)) {
+          if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+          const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+          descriptors += count;
+          for (size_t i = 0; i < count; ++i) {
+            int fd;
+            memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
+            if (fence < 0) fence = fd;
+            else close(fd);
+          }
+        }
+        const bool received = n == static_cast<ssize_t>(sizeof p) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+        const bool released = received && p.magic == kDisplayReleased;
+        const bool with_fence = released && p.b == kDisplayReleaseFence;
+        if (!received || (released && p.b && !with_fence) || descriptors != static_cast<size_t>(with_fence)) {
+          if (fence >= 0) close(fence);
+          if (n > 0) say_("the display: incomplete release packet");
+          break;
+        }
         std::lock_guard<std::mutex> hold(lock_);
-        if (p.magic == kDisplayReleased) {
+        if (released) {
           auto it = held_.find(p.a);
           if (it != held_.end()) {
-            AImage_delete(it->second);
+            AImage_deleteAsync(it->second, fence);
+            fence = -1;
             held_.erase(it);
             image_released_.notify_one();
             ++released_;
           }
         } else if (p.magic == kDisplayShowing) {
-          const bool showing = p.a != 0;
+          // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
+          const bool compatible = p.c == kDisplayVersion;
+          const bool showing = compatible && p.a != 0;
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
-          if (!showing) forget_link();  // (its buffers stay known to it, but cost little to send again)
+          // Losing the layer does not release submitted images. The app can still acknowledge them.
+          release_fences_ = compatible && p.b != 0;
           showing_ = showing;
         }
+        if (fence >= 0) close(fence);
       }
+      // Wake any producer send before taking its lock and closing the link.
+      shutdown(sv[0], SHUT_RDWR);
+      bool retired;
       {
         std::lock_guard<std::mutex> hold(lock_);
         if (showing_) say_("the display: the app is gone");
         link_ = -1;
-        forget_link();
+        showing_ = false;
+        release_fences_ = false;
+        sent_.clear();
+        // Keep unresolved images acquired while this producer still owns the queue.
+        retired = retired_ = !held_.empty();
+        image_released_.notify_one();
       }
-      close(fd);
-      if (pid > 0) {
-        int status = 0;
-        waitpid(pid, &status, 0);
-        // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
-        // that cannot run, or run-as refusing the package.
-        if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
-          say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
-              status);
-          return;
-        }
+      close(sv[0]);
+      int status = 0;
+      pid_t ended;
+      do ended = waitpid(pid, &status, 0);
+      while (ended < 0 && errno == EINTR);
+      // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
+      // that cannot run, or run-as refusing the package.
+      if (ended < 0) {
+        say_("the display: waiting for the relay failed (%s)", strerror(errno));
+        return;
+      }
+      if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
+        say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
+            status);
+        return;
+      }
+      if (retired && !replace_reader()) {
+        say_("the display: cannot replace the retired queue; frames go the panel link's way");
+        return;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
@@ -271,13 +322,16 @@ class DisplayOut {
   void (*say_)(const char* fmt, ...);
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
-  AImageReader* reader_ = nullptr;
-  ANativeWindow* window_ = nullptr;
+  ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
 
   std::mutex lock_;  // all below
+  AImageReader* reader_ = nullptr;
+  AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;
   int link_ = -1;
   bool showing_ = false;
+  bool release_fences_ = false;
+  bool retired_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;

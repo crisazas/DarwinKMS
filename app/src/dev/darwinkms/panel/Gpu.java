@@ -53,6 +53,32 @@ final class Gpu {
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
 
+    enum TurnipMode {
+        SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
+        UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
+        UBWC(R.string.settings_turnip_ubwc, "TU_DEBUG="),
+        SYSMEM(R.string.settings_turnip_sysmem, "TU_DEBUG=sysmem,noubwc");
+
+        private static final String PREF = "turnip_mode";
+        final int label;
+        private final String[] env;
+
+        TurnipMode(int label, String... env) {
+            this.label = label;
+            this.env = env;
+        }
+
+        static TurnipMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return SAFE; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start (a package built without it, a file `no-gpu` beside
@@ -180,8 +206,7 @@ final class Gpu {
      * own first).
      */
     private static List<Boolean> drivers(Context c, File home) {
-        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
-        boolean carried = new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+        boolean carried = carriesTurnip(c);
         boolean last = carried && home != null
                 && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
         List<Boolean> order = new ArrayList<>();
@@ -190,20 +215,23 @@ final class Gpu {
         return order;
     }
 
+    static boolean carriesTurnip(Context c) {
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+    }
+
     /**
-     * The host's options for a driver: none for the device's own; for Turnip, --driver, and
-     * Turnip's buffers uncompressed (TU_DEBUG=noubwc). What Turnip writes UBWC-compressed the
-     * system's driver reads right only where both set TP_UBWC_FLAG_HINT alike, which the app
-     * cannot read: where they differ (Mesa leaves it off for the Adreno 740, the system drivers of
-     * recent firmware set it) SurfaceFlinger shows diamond-shaped black dots, worst while it
-     * composites another app's window over this one on the GPU. Uncompressed, nothing depends on
-     * the hint. gpu-host.args, after these, can turn compression back on where the firmware's
-     * hint is known (docs/gpu/adreno-740-turnip.md).
+     * The host's options for a driver: none for the device's own; for Turnip, --driver and the
+     * selected mode. By default its buffers are uncompressed (TU_DEBUG=noubwc). With UBWC,
+     * both drivers must set TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show
+     * diamond-shaped black dots (docs/gpu/adreno-740-turnip.md). gpu-host.args comes after these
+     * options and can override them for debugging.
      */
     private static List<String> driver(Context c, boolean turnip) {
         List<String> o = new ArrayList<>();
         if (!turnip) return o;
-        Collections.addAll(o, "--env", "TU_DEBUG=noubwc", "--driver", c.getApplicationInfo().nativeLibraryDir);
+        for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+        Collections.addAll(o, "--driver", c.getApplicationInfo().nativeLibraryDir);
         return o;
     }
 
@@ -323,6 +351,11 @@ final class Gpu {
     private static List<String> options(Context c, File home) {
         List<String> o = new ArrayList<>();
         Collections.addAll(o, "--gpu", SOCKET);
+        // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
+        // device is what preview draws through, and excluding it crash-loops the daemon
+        // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
+        // creations a second, each a full translation in the host) is handled host-side,
+        // where gpu-host caches refused pipeline creates instead of re-translating them.
         File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         if (!cameraProvider.isFile())
             Collections.addAll(o, "--gpu-not", "cameracaptured");

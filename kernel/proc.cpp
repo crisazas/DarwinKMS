@@ -8,6 +8,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
+#include "torch.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -17,9 +18,11 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -50,8 +53,12 @@ pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
+  torch::before_fork();
+  hostlink::torch_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  hostlink::torch_after_fork(child == 0);
+  torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
@@ -89,6 +96,8 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
+  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
+                                   // so forks and other processes read pid 1's live value)
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -96,6 +105,29 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// Under the process lock, claim the task once. The IPC slot and the process
+// table entry have independent lifetimes. Destroy the task after unlocking.
+int take_task(Proc& p) {
+  if (p.task_gone) return -1;
+  p.task_gone = true;
+  return p.task;
+}
+
+// A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
+// or a concurrent wait4 may already have retired the task or the process.
+void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
+  int task;
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[pslot];
+    if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
+    p.exited = true;
+    p.used = false;
+    task = take_task(p);
+  }
+  if (task >= 0) ipc::task_destroy(task, pid);
+}
 
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
 // cut it off.
@@ -223,6 +255,7 @@ void* shared_slot(const char* name, size_t size) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
+  g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
   shared_slot("audit", 16 * 1024);
@@ -347,9 +380,161 @@ void on_exit(int status) {
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
   }
   shm::wake_all(&g->events);
-  ipc::task_destroy(self().task);
+  torch::on_process_exit();
+  ipc::task_destroy(self().task, self().pid);
+  shm::Hold h(g->lock);
   self().task_gone = true;
 }
+
+// Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
+// memorystatus_get_level): XNU exposes available memory as a percentage of total memory
+// (0..100, falling as pressure rises; the base answered a constant 80). iOS sheds processes
+// itself when memory runs out, lowest priority first; ikernel has no memorystatus daemon,
+// and until now the first thing to die under Android pressure was the panel app whole
+// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
+// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
+// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
+// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+// DNS daemons), active camera capture, and foreground apps are never shed.
+int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+
+namespace {
+
+bool protected_daemon(const char* path) {
+  static constexpr std::string_view kProtectedPaths[] = {
+      "/usr/libexec/idroid-installd",
+      "/usr/libexec/idroid-dns",
+      "/usr/libexec/cameracaptured",
+  };
+  const std::string_view p(path);
+  for (std::string_view prot : kProtectedPaths)
+    if (p == prot) return true;
+  // Core system daemons matching fwprep's launchdCoreKeepLabels set, matched by
+  // full executable basename rather than 16-byte truncated p.comm (which would
+  // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
+  const size_t slash = p.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
+  static constexpr std::string_view kCore[] = {
+      "launchd",              "SpringBoard",         "backboardd",       "runningboardd",
+      "configd",              "logd",                "tccd",             "securityd",
+      "notifyd",              "distnoted",           "fseventsd",        "containermanagerd",
+      "cfprefsd",             "lsd",                 "trustd",           "timed",
+      "powerd",               "powerexceptionsd",    "UserEventAgent",   "mDNSResponder",
+      "audiomxd",             "iconservicesagent",   "pkd",              "fontservicesd",
+      "keybagd",              "usermanagerd",        "MobileFileIntegrity", "apfs_iosd",
+      "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
+      "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
+      "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
+      "idroid-dns",           "cameracaptured",
+  };
+  for (std::string_view k : kCore)
+    if (base == k) return true;
+  return false;
+}
+
+void shed_under_pressure() {
+  static std::atomic<int64_t> last_ns{0};
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  // Claim this second's look only when actually taking it: poll_children runs on every
+  // process event, and stamping the time on every call would push the next look out forever
+  // exactly while events churn.
+  int64_t last = last_ns.load();
+  if (now - last < 1000000000LL) return;
+  if (!last_ns.compare_exchange_strong(last, now)) return;
+
+  long total_kb = 0, avail_kb = 0;
+  if (FILE* f = fopen("/proc/meminfo", "r")) {
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
+      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+    }
+    fclose(f);
+  }
+  if (total_kb <= 0) return;
+  long pct = avail_kb * 100 / total_kb;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  g->mem_level = static_cast<int32_t>(pct);
+  if (pct >= 12) return;
+  const bool severe = pct < 6;
+
+  struct Victim {
+    int32_t pid;
+    int32_t host;
+    int tier;
+    char path[256];
+  };
+  static thread_local Victim victims[kMaxProcs];
+  int n = 0;
+  {
+    shm::Hold h(g->lock);
+    for (auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
+      const std::string_view gp(p.path);
+      int tier;
+      if (gp.find(".appex/") != std::string_view::npos)
+        tier = 0;  // on-demand extension: shed first, restarted when asked again
+      else if (severe && !protected_daemon(p.path) &&
+               gp.find(".app/") == std::string_view::npos &&
+               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
+        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
+      else
+        continue;
+      victims[n].pid = p.pid;
+      victims[n].host = p.host_pid;
+      victims[n].tier = tier;
+      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
+      ++n;
+    }
+  }
+  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
+  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
+  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
+  // and entries are recorded only after a successful kill.
+  constexpr int kCooldownCap = 512;
+  constexpr int64_t kCooldownNs = 20000000000LL;
+  static struct {
+    uint64_t hash;
+    int64_t at_ns;
+  } shed[kCooldownCap];
+  const int budget = severe ? 16 : 8;
+  int killed = 0;
+  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+    for (int i = 0; i < n && killed < budget; ++i) {
+      if (victims[i].tier != tier) continue;
+      uint64_t vh = 1469598103934665603ull;
+      for (const char* s = victims[i].path; *s; ++s) {
+        vh ^= static_cast<uint8_t>(*s);
+        vh *= 1099511628211ull;
+      }
+      if (vh == 0) vh = 1;
+      bool recent = false;
+      int free_slot = -1;
+      for (int j = 0; j < kCooldownCap; ++j) {
+        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
+          recent = true;
+          break;
+        }
+        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
+          free_slot = j;
+      }
+      if (recent) continue;
+      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      ++killed;
+      if (free_slot >= 0) {
+        shed[free_slot].hash = vh;
+        shed[free_slot].at_ns = now;
+      }
+      logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
+           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+    }
+  }
+}
+
+}  // namespace
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
 // kernel) never gets to say so. Its parent finds out here: called from time to time in
@@ -357,7 +542,7 @@ void on_exit(int status) {
 // then tells the guest, which reaps them) and ends their tasks. Returns whether this
 // process has children that run.
 bool poll_children() {
-  struct Child { int slot; pid_t host; };
+  struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
   int n = 0;
   {
@@ -365,7 +550,7 @@ bool poll_children() {
     for (int k = 0; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
       if (!p.used || p.exited || p.ppid != self().pid || p.host_pid <= 0) continue;
-      kids[n++] = {k, p.host_pid};
+      kids[n++] = {k, p.host_pid, p.pid};
     }
   }
   bool running = false;
@@ -380,18 +565,20 @@ bool poll_children() {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
-      if (!p.used || p.exited || p.host_pid != kids[i].host) continue;  // said so itself meanwhile
+      if (!p.used || p.exited || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
       // It ended without saying so: by a signal of the host's (the guest's own faults and
       // exits are reported by the process itself).
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
-      if (!p.task_gone) { task = p.task; p.task_gone = true; }
+      task = take_task(p);
     }
-    if (task >= 0) ipc::task_destroy(task);
+    if (task >= 0) ipc::task_destroy(task, kids[i].pid);
+    torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
+  if (self().pid == 1) shed_under_pressure();
   return running;
 }
 
@@ -472,7 +659,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup) {
     if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
-    if (spawn_pgroup > 0) {
+    if (setexec) {
+      // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
+      // Check before changing credentials, ports or files, and never enter the new image.
+      if (proc::setpgid(0, spawn_pgroup).err) trap::guest_crashed(SIGKILL);
+    } else if (spawn_pgroup > 0) {
       shm::Hold h(g->lock);
       int32_t self_sid = self().sid ? self().sid : kProcessGroup;
       bool found = false;
@@ -587,12 +778,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
+  auto finish = [&](trap::Sys result) {
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+    return result;
+  };
   pid_t host = setexec ? 0 : fork_guest();
-  if (host < 0) return trap::Sys::fail(d::err(errno));
+  if (host < 0) {
+    int e = errno;
+    discard_child(pslot, slot, pid, 0);
+    return finish(trap::Sys::fail(d::err(e)));
+  }
   if (host > 0) {
     {
       shm::Hold h(g->lock);
-      g->procs[pslot].host_pid = host;
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid) p.host_pid = host;
     }
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -602,28 +805,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           ::kill(host, SIGKILL);
           int st = 0;
           while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
-          {
-            shm::Hold h(g->lock);
-            g->procs[pslot].exited = true;
-            g->procs[pslot].used = false;
-            g->procs[pslot].task_gone = true;
-          }
-          ipc::task_destroy(slot);
-          for (char** s = argv; *s; ++s) free(*s);
-          for (char** s = envp; *s; ++s) free(*s);
-          free(argv);
-          free(envp);
-          return pr;
+          discard_child(pslot, slot, pid, host);
+          return finish(pr);
         }
       }
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
-    for (char** s = argv; *s; ++s) free(*s);
-    for (char** s = envp; *s; ++s) free(*s);
-    free(argv);
-    free(envp);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    return trap::Sys::ok();
+    return finish(trap::Sys::ok());
   }
 
   // Child (or exec in place).
@@ -682,7 +871,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) close(fd);
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
-  else if (want_setpgroup) (void)proc::setpgid(0, spawn_pgroup);  // POSIX_SPAWN_SETPGROUP
+  else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
   if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset forwarded signals to SIG_DFL
     for (int dsig : {13 /*SIGPIPE*/, 18 /*SIGTSTP*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/}) {
       if (sigdefault & (1u << (dsig - 1))) signal(darwin_signal_to_linux(dsig), SIG_DFL);
@@ -728,13 +917,13 @@ trap::Sys fork() {
   pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
-    shm::Hold h(g->lock);
-    g->procs[pslot].used = false;
+    discard_child(pslot, slot, pid, 0);
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
     shm::Hold h(g->lock);
-    g->procs[pslot].host_pid = host;
+    Proc& p = g->procs[pslot];
+    if (p.used && p.pid == pid) p.host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -792,6 +981,8 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool assumed_identity() { return assumed(); }
+
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
@@ -803,13 +994,6 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   t_cred = {uid, uid, uid, gid, gid, gid};
   t_assumed_by = self().pid;
   return 0;
-}
-
-bool assumed_identity(uint32_t* uid, uint32_t* gid) {
-  if (!assumed()) return false;
-  if (uid) *uid = t_cred.euid;
-  if (gid) *gid = t_cred.egid;
-  return true;
 }
 
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
@@ -923,6 +1107,8 @@ trap::Sys setpgid(int32_t gpid, int32_t gpgid) {
     shm::Hold h(g->lock);
     Proc* target = by_pid(target_gpid);
     if (!target || target->exited) return trap::Sys::fail(d::ESRCH_);
+    // The first guest process can lead a session without leading its host's.
+    if (target->sid == target->pid) return trap::Sys::fail(d::EPERM_);
     target_hpid = target->host_pid;
     if (target_gpgid == target_gpid) {
       target_hpgid = target->host_pid;
@@ -985,6 +1171,12 @@ int32_t guest_pgid_of_host(int32_t host_pgid) {
   return kProcessGroup;
 }
 
+int32_t guest_pid_of(int32_t host_pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_host_pid(host_pid);
+  return p ? p->pid : -1;
+}
+
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -1013,12 +1205,12 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       if (WIFEXITED(st) || WIFSIGNALED(st)) {
         p->exited = true;
         p->used = false;
-        if (!p->task_gone) reap_task = p->task;  // (its slot may be another process's by now)
-        p->task_gone = true;
+        reap_task = take_task(*p);
       }
     }
   }
-  if (reap_task >= 0) ipc::task_destroy(reap_task);  // when the child could not (killed)
+  if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
+  if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   int dst = wait_status_to_darwin(st);
   if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
   if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);

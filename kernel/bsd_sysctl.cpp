@@ -21,6 +21,7 @@
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -118,7 +119,7 @@ const Entry kEntries[] = {
     {"kern.prng.user_reseed_count", {0}, [] { return i64(0); }},
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
-    {"kern.memorystatus_level", {0}, [] { return i32(80); }},
+    {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
     {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
     {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
@@ -226,6 +227,8 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
+constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
+constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 Dyn g_dyn[64];
@@ -324,6 +327,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
+      uint64_t cap = 0, size = sizeof kIfCountOid;
+      if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+      if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+      if (!a[2]) return Sys::ok();
+      if (cap < size) return Sys::fail(d::ENOMEM_);
+      return copy_out(a[2], kIfCountOid, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
       memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
@@ -377,6 +388,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+    if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
+      return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
@@ -395,6 +408,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
+    return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {

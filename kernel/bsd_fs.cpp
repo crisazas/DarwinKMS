@@ -886,7 +886,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmd ? rmdir(hp) : unlink(hp));
+      *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -915,7 +915,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
-      *out = host(link(hp, hp2));
+      if (link(hp, hp2) == 0) *out = Sys::ok();
+      else {
+        e = path::link_fallback(hp, hp2, errno);
+        *out = e ? Sys::fail(d::err(e)) : Sys::ok();
+      }
       return true;
     }
     case B_chmod_extended: {

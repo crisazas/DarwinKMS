@@ -25,11 +25,12 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
-#include "commpage.h"
+#include "torch.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -52,7 +53,13 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
+int net_lo_closing(int fd);
+bool net_lo_reconnect(int fd);
+void net_lo_closed(int port);
 void net_fd_closed(int fd);
+bool net_route_fd(int fd);
+Sys net_route_write(int fd, uint64_t buf, size_t len);
+bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
@@ -244,6 +251,9 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
+  if (!strcmp(host_path, torch::kDevice))
+    return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
+                                   (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -260,6 +270,16 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
     gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    return Sys::ok();
+  }
+  if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
+    memset(&st, 0, sizeof st);
+    st.st_mode = S_IFCHR | 0666;
+    st.st_nlink = 1;
+    st.st_ino = 0x3fe;
+    st.st_rdev = 0x0f01;
+    st.st_blksize = 4096;
+    d::stat_from_linux(st, gp<d::stat64_>(out));
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
@@ -359,7 +379,17 @@ Sys do_fcntl(const uint64_t* a) {
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
-    case 4: return host(fcntl(fd, F_SETFL, d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND)));
+    case 4: {
+      int cur = fcntl(fd, F_GETFL);
+      if (cur < 0) return host(cur);
+      int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
+      // Preserve Linux's O_DIRECT packet-mode flag on pipes (e.g. /dev/idroid-torch one-way opens).
+      if (cur & O_DIRECT) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) next |= O_DIRECT;
+      }
+      return host(fcntl(fd, F_SETFL, next));
+    }
     case 50:    // F_GETPATH
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
@@ -390,48 +420,8 @@ Sys do_fcntl(const uint64_t* a) {
       return Sys::ok();
     case 7: case 8: case 9:      // F_GETLK, F_SETLK, F_SETLKW
     case 10: case 93:            // F_SETLKWTIMEOUT, F_OFD_SETLKWTIMEOUT
-    case 90: case 91: case 92: { // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK
-      // Darwin's struct flock: start, len, pid, type (1 read, 2 unlock, 3 write), whence.
-      struct DFlock { int64_t start, len; int32_t pid; int16_t type, whence; } df;
-      if (!vm::range_in_guest(arg, sizeof df)) return Sys::fail(d::EFAULT_);
-      memcpy(&df, gp<uint8_t>(arg), sizeof df);
-      bool ofd = cmd >= 90;
-      struct flock64 lf {};
-      lf.l_type = df.type == 1 ? F_RDLCK : df.type == 3 ? F_WRLCK : F_UNLCK;
-      lf.l_whence = df.whence;
-      lf.l_start = df.start;
-      lf.l_len = df.len;
-      lf.l_pid = 0;
-      int lcmd = cmd == 7 ? F_GETLK64 : cmd == 8 ? F_SETLK64 : cmd == 9 ? F_SETLKW64
-               : cmd == 90 ? F_OFD_SETLK : cmd == 91 ? F_OFD_SETLKW : F_OFD_GETLK;
-      (void)ofd;
-      if (cmd == 10 || cmd == 93) {
-        // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
-        // try, and try again every 5 ms until the time is up.
-        struct { int64_t sec, nsec; } to;
-        if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
-        memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
-        int64_t left_ms = to.sec * 1000 + to.nsec / 1000000;
-        lcmd = cmd == 10 ? F_SETLK64 : F_OFD_SETLK;
-        for (;;) {
-          if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
-          if (errno != EAGAIN && errno != EACCES) return Sys::fail(d::err(errno));
-          if (left_ms <= 0) return Sys::fail(d::ETIMEDOUT_);
-          usleep(5000);
-          left_ms -= 5;
-        }
-      }
-      if (fcntl(fd, lcmd, &lf) != 0) return Sys::fail(d::err(errno));
-      if (cmd == 7 || cmd == 92) {
-        df.type = lf.l_type == F_RDLCK ? 1 : lf.l_type == F_WRLCK ? 3 : 2;
-        df.whence = lf.l_whence;
-        df.start = lf.l_start;
-        df.len = lf.l_len;
-        df.pid = lf.l_pid;
-        memcpy(gp<uint8_t>(arg), &df, sizeof df);
-      }
-      return Sys::ok();
-    }
+    case 90: case 91: case 92:    // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK
+      return do_fcntl_lock(fd, cmd, arg);
     case 95:   // F_SETCONFINED: the fd stays in this process (no effect here)
       return Sys::ok();
     case 96:   // F_GETCONFINED
@@ -1135,6 +1125,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_write: case B_write_nocancel: {
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      if (net_route_fd(static_cast<int>(a[0]))) return net_route_write(static_cast<int>(a[0]), a[1], a[2]);
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -1144,6 +1136,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
       }
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      if (r < 0 && net_lo_reconnect(static_cast<int>(a[0]))) r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
@@ -1161,9 +1154,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_pwritev: case B_pwritev_nocancel:
       return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+    case B_guarded_write_np:
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
     case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+    case B_guarded_writev_np:
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -1177,6 +1174,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_writev: case B_writev_nocancel: {
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
         const iovec* v = gp<iovec>(a[1]);
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
@@ -1188,7 +1186,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
         }
       }
-      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
+      long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
+      if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))
+        r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
+      return host(r);
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
@@ -1198,7 +1199,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
       }
-      return host(close(fd));
+      int lo = fd >= 0 ? net_lo_closing(fd) : -1;
+      Sys r = host(close(fd));
+      net_lo_closed(lo);
+      return r;
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -1230,24 +1234,30 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: return host(dup(static_cast<int>(a[0])));
     case B_dup2: {
-      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        lo = net_lo_closing(to);
       }
-      return host(dup2(from, to));
+      Sys r = host(dup2(from, to));
+      net_lo_closed(lo);
+      return r;
     }
     case B_dup3: {
-      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]);
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        lo = net_lo_closing(to);
       }
-      return host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+      Sys r = host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+      net_lo_closed(lo);
+      return r;
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
@@ -1311,6 +1321,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
       int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+      if (!strcmp(hp, torch::kDevice)) {
+        return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
+      }
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
       return host(access(hp, amode));
     }
@@ -1397,6 +1410,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (hpgrp <= 0) return Sys::fail(d::EPERM_);
         return host(ioctl(fd, 0x5410u, &hpgrp));
       }
+      Sys net_res;
+      if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
@@ -1550,22 +1565,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_madvise: {
-      // MADV_ZERO (11): exactly [addr, addr+len) reads as zeroes afterwards (xzm relies
-      // on it). Whole host pages inside the range are dropped (anonymous private memory
-      // comes back zero); the rest is cleared by hand.
+      // MADV_ZERO (11): every guest page the range touches reads as zeroes afterwards, or the
+      // call fails and malloc and WebKit clear the memory themselves. WebKit asks whether the
+      // kernel knows this advice by giving it for a page it mapped PROT_NONE.
       if (a[2] == 11 && a[1]) {
-        uint64_t lo = a[0], hi = a[0] + a[1];
-        if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
-        memobj::prepare_write(lo, a[1]);
-        uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
-        if (plo < phi) {
-          if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
-        } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+        if (!vm::range_in_guest(a[0], a[1])) return Sys::fail(d::EINVAL_);
+        const uint64_t lo = vm::round_down(a[0]);
+        switch (memobj::zero(lo, vm::round_up(a[0] + a[1]) - lo)) {
+          case 0: break;
+          case 2: return Sys::fail(d::EPERM_);    // KERN_PROTECTION_FAILURE
+          case 6: return Sys::fail(d::ENOMEM_);   // KERN_RESOURCE_SHORTAGE
+          case 8: return Sys::fail(d::ENOTSUP_);  // KERN_NO_ACCESS
+          default: return Sys::fail(d::EINVAL_);  // KERN_INVALID_ADDRESS
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
@@ -1861,26 +1872,30 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (cond) {
         uint64_t kr = ipc::semaphore_wait(cond, ns);
-        if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
         if (kr == 0) return Sys::ok();
+        if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
+        // KERN_ABORTED: a signal ended the wait, which XNU reports as EINTR; a
+        // destroyed semaphore is EINVAL.
+        return Sys::fail(kr == 14 ? d::EINTR_ : d::EINVAL_);
       }
       if (ns > 0) {
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
-        nanosleep(&ts, nullptr);
+        if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) return Sys::fail(d::EINTR_);
       }
       return Sys::fail(d::ETIMEDOUT_);
     }
     case B_gettid: {
-      // gettid(uid*, gid*): per-thread credentials (pthread_getugid_np)
-      uint32_t uid = 0, gid = 0;
-      if (proc::assumed_identity(&uid, &gid)) {
-        if (a[0]) memcpy(gp<uint8_t>(a[0]), &uid, 4);
-        if (a[1]) memcpy(gp<uint8_t>(a[1]), &gid, 4);
-        return Sys::ok(0);
-      }
-      if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
-      if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
-      return Sys::fail(d::ESRCH_);
+      // gettid(uid*, gid*): the real ids of the identity the calling thread assumed (settid).
+      // A thread that assumed none has none to give: ESRCH, and neither pointer is written, as
+      // XNU's gettid (bsd/kern/kern_prot.c). Otherwise each id is copied out. An address that
+      // is not the guest's is EFAULT here, on purpose: XNU's suword fails with -1, which its
+      // arm64 dispatch takes as ERESTART and runs the call again, so the caller never gets
+      // past it; EFAULT lets it go on.
+      if (!proc::assumed_identity()) return Sys::fail(d::ESRCH_);
+      const proc::Cred& cr = proc::cred();
+      if (!copy_out(a[0], &cr.ruid, sizeof cr.ruid) || !copy_out(a[1], &cr.rgid, sizeof cr.rgid))
+        return Sys::fail(d::EFAULT_);
+      return Sys::ok();
     }
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);

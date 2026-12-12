@@ -32,10 +32,11 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            daemonJobs(c, root);
             timeZone(root);
             return;
         }
-        if (device != Device.PHONE) {  // the daemons and the driver are built for iOS
+        if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root);

@@ -73,6 +73,15 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: Java unit tests
+        run: |
+          mkdir -p build/host/java-classes
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
+          java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
+          java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -107,7 +116,10 @@ jobs:
             build/android/ikernel-base
             build/host/locktest
             build/host/pathtest
+            build/host/waittest
             build/host/stattest
+            build/host/torchtest
+            build/host/iokittest
           if-no-files-found: error
 
   fwprep:
@@ -143,7 +155,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -166,6 +178,12 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+      - name: Installer transaction tests (macOS)
+        run: |
+          mkdir -p build/host
+          xcrun --sdk macosx clang -Wall -fobjc-arc -framework Foundation \
+            tests/guest/installtxn.m -o build/host/install-transaction
+          build/host/install-transaction
       - name: Guest tests (arm64e, iOS SDK)
         run: |
           scripts/build-guest.sh
@@ -210,7 +228,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW
