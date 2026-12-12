@@ -288,6 +288,13 @@ std::atomic<bool> g_sigchld_autoreap{false};
 std::atomic<bool> g_sigchld_caught{false};
 std::atomic<bool> g_need_reap_children{false};
 siginfo_t g_pending_siginfo[32];
+int32_t g_pending_sender_pid[32];
+
+int32_t translate_sender_pid(const siginfo_t* lsi) {
+  if (!lsi) return 0;
+  int32_t gpid = (lsi->si_pid > 0) ? proc::guest_pid_of_signal_safe(lsi->si_pid) : -1;
+  return gpid > 0 ? gpid : lsi->si_pid;
+}
 
 struct SigActHold {
   SigActHold() { while (g_sigact_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
@@ -343,7 +350,8 @@ void apply_darwin_mask_to_sigset(uint32_t dmask, sigset_t* set) {
 }
 
 bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const GuestSigAction& act,
-                                const siginfo_t* lsi, uint32_t saved_dmask, bool from_host_signal) {
+                                const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
+                                bool from_host_signal) {
   if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) return false;
   auto& m = uc->uc_mcontext;
   uint64_t frame_sp = 0;
@@ -363,8 +371,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   if (lsi) {
     frame.si.err = lsi->si_errno ? d::err(lsi->si_errno) : 0;
     frame.si.code = lsi->si_code;
-    int32_t gpid = (lsi->si_pid > 0) ? proc::guest_pid_of_signal_safe(lsi->si_pid) : -1;
-    frame.si.pid = gpid > 0 ? gpid : lsi->si_pid;
+    frame.si.pid = sender_pid;
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
   }
@@ -475,6 +482,7 @@ void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
       }
     }
     siginfo_t si_copy = g_pending_siginfo[dsig];
+    int32_t sender_pid = g_pending_sender_pid[dsig];
     if (act.handler > 1 && act.tramp) {
       th->has_sigsuspend_restore = 0;
       if (can_restart && (act.flags & kDarwinSaRestart)) {
@@ -483,7 +491,7 @@ void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
         uc->uc_mcontext.regs[16] = th->restart_x16;
         uc->uc_mcontext.pstate = th->restart_pstate;
       }
-      if (deliver_guest_signal_frame(th, uc, dsig, act, &si_copy, restore_mask, false)) return;
+      if (deliver_guest_signal_frame(th, uc, dsig, act, &si_copy, sender_pid, restore_mask, false)) return;
     }
   }
   if (from_sigsuspend) th->has_sigsuspend_restore = 0;
@@ -943,6 +951,9 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     return;
   }
   if (int dsig = deliverable_linux_to_darwin(sig)) {
+    // Capture guest sender PID before signalling autoreap, so deferred delivery still sees
+    // the child's guest PID even if automatic reaping retires its Proc slot first.
+    const int32_t sender_pid = translate_sender_pid(si);
     if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire)) {
       g_need_reap_children.store(true, std::memory_order_release);
     }
@@ -961,7 +972,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       g_sigact_lock.store(0, std::memory_order_release);
       if (act.handler > 1 && act.tramp) {
         uint32_t saved_mask = th->guest_sigmask;
-        if (deliver_guest_signal_frame(th, uc, dsig, act, si, saved_mask, true)) return;
+        if (deliver_guest_signal_frame(th, uc, dsig, act, si, sender_pid, saved_mask, true)) return;
       }
       return;
     }
@@ -970,6 +981,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     if (si) g_pending_siginfo[dsig] = *si;
+    g_pending_sender_pid[dsig] = sender_pid;
     uint32_t bit = 1u << (dsig - 1);
     if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
     else g_pending_guest_sigs.fetch_or(bit, std::memory_order_release);
@@ -1148,12 +1160,16 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
               sa.sa_handler = SIG_DFL;
               if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
               sigaction(lsig, &sa, nullptr);
-            } else if (autoreap || (new_act.tramp && vm::in_guest(new_act.tramp))) {
+            } else if (autoreap || caught) {
               sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
               sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+              // When SIGCHLD is not caught by the guest (SIG_IGN or SIG_DFL|SA_NOCLDWAIT),
+              // keep Linux SA_RESTART so our internal autoreap handler never interrupts
+              // blocking guest syscalls with a spurious EINTR.
+              if (!caught) sa.sa_flags |= SA_RESTART;
               if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
               if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
-              apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
+              if (caught) apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
               sigaction(lsig, &sa, nullptr);
             }
           } else if (new_act.handler == 0 || new_act.handler == 1) {
@@ -1364,6 +1380,7 @@ void guest_signals_on_fork(ThreadHost* th) {
   g_sigact_lock.store(0, std::memory_order_relaxed);
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);
   g_need_reap_children.store(false, std::memory_order_relaxed);
+  memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
@@ -1390,6 +1407,7 @@ void guest_signals_on_exec(ThreadHost* th) {
   }
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);
   g_need_reap_children.store(false, std::memory_order_relaxed);
+  memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;

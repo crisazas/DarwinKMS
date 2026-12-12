@@ -672,4 +672,20 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != true {
 		t.Errorf("repairMacOSData did not enforce 8-bit FB prefs: %#v", gp)
 	}
+
+	// Verify undecodable existing preference files return an error and are not clobbered.
+	corrupt := []byte("not a valid plist")
+	if err := os.WriteFile(gpPath, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacFramebufferPrefs(root); err == nil {
+		t.Fatal("ensureMacFramebufferPrefs succeeded on undecodable plist")
+	}
+	gotCorrupt, err := os.ReadFile(gpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotCorrupt) != string(corrupt) {
+		t.Fatalf("undecodable plist was modified: got %q, want %q", gotCorrupt, corrupt)
+	}
 }
