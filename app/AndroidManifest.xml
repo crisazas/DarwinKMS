@@ -31,7 +31,8 @@
             android:exported="true"
             android:screenOrientation="unspecified"
             android:windowSoftInputMode="adjustNothing|stateHidden"
-            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation">
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -27,5 +27,8 @@ const Identity& get();
 bool phone();
 bool watch();
 bool mac();
+// Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in
+// common and a watch's has not (launchd's personas).
+bool ios();
 
 }  // namespace idroid::identity

@@ -20,9 +20,6 @@ extern SharedCache g_cache;
 extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
 inline bool is_macos() { return g_platform == 1; }
 
-// Returns the shared cache guest directory present in the active root (iOS or macOS).
-const char* default_cache_dir();
-
 // (device, inode) -> guest path for the files the kernel opened itself (fsgetpath).
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path);
 const char* known_path(uint64_t dev, uint64_t ino);
