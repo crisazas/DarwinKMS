@@ -822,7 +822,7 @@ func refreshWatchCachePatches(root string) error {
 	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
 }
 
-const macCachePatchVersion = "mac-1\n" // mac-1: libsystem_malloc xzone KERN_NO_SPACE fallback
+const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
@@ -847,6 +847,9 @@ func refreshMacCachePatches(root string) error {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := repairMacOSData(root); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
