@@ -284,6 +284,9 @@ struct GuestSigAction {
 GuestSigAction g_guest_actions[32];
 std::atomic<int> g_sigact_lock{0};
 std::atomic<uint32_t> g_pending_guest_sigs{0};
+std::atomic<bool> g_sigchld_autoreap{false};
+std::atomic<bool> g_sigchld_caught{false};
+std::atomic<bool> g_need_reap_children{false};
 siginfo_t g_pending_siginfo[32];
 
 struct SigActHold {
@@ -360,7 +363,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   if (lsi) {
     frame.si.err = lsi->si_errno ? d::err(lsi->si_errno) : 0;
     frame.si.code = lsi->si_code;
-    int32_t gpid = (!from_host_signal && lsi->si_pid > 0) ? proc::guest_pid_of(lsi->si_pid) : -1;
+    int32_t gpid = (lsi->si_pid > 0) ? proc::guest_pid_of_signal_safe(lsi->si_pid) : -1;
     frame.si.pid = gpid > 0 ? gpid : lsi->si_pid;
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
@@ -386,6 +389,11 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 
   if (th && uc == &th->fast_uc) {
     memcpy(frame.mc.ns.v, th->fast_q, sizeof frame.mc.ns.v);
+    uint64_t fpsr = 0, fpcr = 0;
+    asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    frame.mc.ns.fpsr = static_cast<uint32_t>(fpsr);
+    frame.mc.ns.fpcr = static_cast<uint32_t>(fpcr);
   } else if (fpsimd_context* fp = find_fpsimd(m)) {
     memcpy(frame.mc.ns.v, fp->vregs, sizeof frame.mc.ns.v);
     frame.mc.ns.fpsr = fp->fpsr;
@@ -422,10 +430,15 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 }
 
 void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
+  if (g_need_reap_children.exchange(false, std::memory_order_acq_rel)) {
+    proc::reap_auto_reaped_children();
+  }
   if (!th) return;
   const bool from_sigsuspend = th->has_sigsuspend_restore != 0;
   const uint32_t check_mask = from_sigsuspend ? th->sigsuspend_temp_mask : th->guest_sigmask;
   const uint32_t restore_mask = from_sigsuspend ? th->sigsuspend_restore_mask : th->guest_sigmask;
+  const bool can_restart = th->can_restart != 0;
+  th->can_restart = 0;
 
   uint32_t th_pend = __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE);
   uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
@@ -453,6 +466,10 @@ void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
       act = g_guest_actions[dsig];
       if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
         g_guest_actions[dsig] = {};
+        if (dsig == 20) {
+          g_sigchld_autoreap.store(false, std::memory_order_release);
+          g_sigchld_caught.store(false, std::memory_order_release);
+        }
         int lsig = proc::darwin_signal_to_linux(dsig);
         if (lsig > 0) signal(lsig, SIG_DFL);
       }
@@ -460,6 +477,12 @@ void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
     siginfo_t si_copy = g_pending_siginfo[dsig];
     if (act.handler > 1 && act.tramp) {
       th->has_sigsuspend_restore = 0;
+      if (can_restart && (act.flags & kDarwinSaRestart)) {
+        uc->uc_mcontext.pc = th->restart_pc;
+        uc->uc_mcontext.regs[0] = th->restart_x0;
+        uc->uc_mcontext.regs[16] = th->restart_x16;
+        uc->uc_mcontext.pstate = th->restart_pstate;
+      }
       if (deliver_guest_signal_frame(th, uc, dsig, act, &si_copy, restore_mask, false)) return;
     }
   }
@@ -627,6 +650,7 @@ ThreadHost* thread_prepare() {
   th->altstack_sp = 0;
   th->altstack_size = 0;
   th->altstack_flags = kDarwinSsDisable;
+  th->can_restart = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -637,8 +661,8 @@ ThreadHost* thread_prepare() {
   if (th->host_tid == getpid()) {
     th->guest_sigmask = read_host_sigmask_darwin();
   } else {
+    // Non-leader threads inherit the creator's mask in host_thread_main (threads.cpp).
     th->guest_sigmask = 0;
-    sync_host_sigmask(0);
   }
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
@@ -919,12 +943,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     return;
   }
   if (int dsig = deliverable_linux_to_darwin(sig)) {
+    if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire)) {
+      g_need_reap_children.store(true, std::memory_order_release);
+    }
     ThreadHost* th = current_thread();
     if (!th) th = g_tls_th;
     if (vm::in_guest(pc) && th && g_sigact_lock.exchange(1, std::memory_order_acquire) == 0) {
       GuestSigAction act = g_guest_actions[dsig];
       if (act.handler > 1 && (act.flags & kDarwinSaResethand)) {
         g_guest_actions[dsig] = {};
+        if (dsig == 20) {
+          g_sigchld_autoreap.store(false, std::memory_order_release);
+          g_sigchld_caught.store(false, std::memory_order_release);
+        }
         signal(sig, SIG_DFL);
       }
       g_sigact_lock.store(0, std::memory_order_release);
@@ -932,6 +963,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
         uint32_t saved_mask = th->guest_sigmask;
         if (deliver_guest_signal_frame(th, uc, dsig, act, si, saved_mask, true)) return;
       }
+      return;
+    }
+    if (dsig == 20 && g_sigchld_autoreap.load(std::memory_order_acquire) &&
+        !g_sigchld_caught.load(std::memory_order_acquire)) {
       return;
     }
     if (si) g_pending_siginfo[dsig] = *si;
@@ -992,7 +1027,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       ThreadHost* th = current_thread();
       if (th) call_enter(th, uc);
       trap::dispatch(uc);
-      if (th) call_leave(th, uc);
+      if (th) {
+        call_leave(th, uc);
+        // Linux rt_sigreturn restores uc_sigmask on return from SIGSYS; mirror the
+        // thread's final Darwin mask so sigprocmask/sigreturn/signal delivery persist.
+        apply_darwin_mask_to_sigset(th->guest_sigmask, &uc->uc_sigmask);
+      }
       return;
     }
     case SIGILL:
@@ -1096,22 +1136,36 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
         if (lsig > 0) {
           struct sigaction sa{};
           sigemptyset(&sa.sa_mask);
-          if (new_act.handler == 0 || new_act.handler == 1) {
-            sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
-            if (dsig == 20 /*SIGCHLD*/) {
+          if (dsig == 20 /*SIGCHLD*/) {
+            bool autoreap = (new_act.handler == 1) || ((new_act.flags & kDarwinSaNocldwait) != 0);
+            bool caught = (new_act.handler > 1 && new_act.tramp && vm::in_guest(new_act.tramp));
+            g_sigchld_autoreap.store(autoreap, std::memory_order_release);
+            g_sigchld_caught.store(caught, std::memory_order_release);
+            if (autoreap) g_need_reap_children.store(true, std::memory_order_release);
+            // Never forward SIG_IGN or SA_NOCLDWAIT on SIGCHLD to Linux: kernel auto-reaping
+            // would bypass ikernel's waitpid cleanup and leak shared Proc table slots.
+            if (new_act.handler == 0 && !autoreap) {
+              sa.sa_handler = SIG_DFL;
               if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
-              if (new_act.flags & kDarwinSaNocldwait) sa.sa_flags |= SA_NOCLDWAIT;
+              sigaction(lsig, &sa, nullptr);
+            } else if (autoreap || (new_act.tramp && vm::in_guest(new_act.tramp))) {
+              sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
+              sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+              if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
+              if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
+              apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
+              sigaction(lsig, &sa, nullptr);
             }
+          } else if (new_act.handler == 0 || new_act.handler == 1) {
+            sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
             sigaction(lsig, &sa, nullptr);
           } else if (new_act.tramp && vm::in_guest(new_act.tramp)) {
+            // Do not set Linux SA_RESTART: caught signals must interrupt blocking host
+            // syscalls so call_leave delivers the guest handler immediately; eligible
+            // syscalls with guest SA_RESTART are rewound in deliver_pending_guest_signal.
             sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
             sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-            if (new_act.flags & kDarwinSaRestart) sa.sa_flags |= SA_RESTART;
             if (new_act.flags & kDarwinSaNodefer) sa.sa_flags |= SA_NODEFER;
-            if (dsig == 20 /*SIGCHLD*/) {
-              if (new_act.flags & kDarwinSaNocldstop) sa.sa_flags |= SA_NOCLDSTOP;
-              if (new_act.flags & kDarwinSaNocldwait) sa.sa_flags |= SA_NOCLDWAIT;
-            }
             apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
             sigaction(lsig, &sa, nullptr);
           }
@@ -1153,12 +1207,22 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   dmask &= ~kUncatchableDarwinMask;
   const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
-  sigset_t lmask{};
-  sigemptyset(&lmask);
-  pthread_sigmask(SIG_SETMASK, nullptr, &lmask);
+  // Block all deliverable host signals before checking pending bits so a signal arriving
+  // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+  sigset_t all_deliv{}, saved_lmask{}, lmask{};
+  sigemptyset(&all_deliv);
+  for (int dsig : kDeliverableDarwinSigs) {
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0) sigaddset(&all_deliv, lsig);
+  }
+  pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
+  lmask = saved_lmask;
   apply_darwin_mask_to_sigset(dmask, &lmask);
 
   for (;;) {
+    if (g_need_reap_children.exchange(false, std::memory_order_acq_rel)) {
+      proc::reap_auto_reaped_children();
+    }
     uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
     uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
     if (((th_pend | gl_pend) & ~dmask) != 0) {
@@ -1167,6 +1231,7 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
         th->sigsuspend_temp_mask = dmask;
         th->has_sigsuspend_restore = 1;
       }
+      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
       return d::EINTR_;
     }
     ::sigsuspend(&lmask);
@@ -1264,6 +1329,17 @@ bool guest_signal_is_caught(int dsig) {
   return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].tramp != 0;
 }
 
+bool guest_signal_has_pending(ThreadHost* th) {
+  uint32_t mask = th ? th->guest_sigmask : 0;
+  uint32_t th_pend = th ? __atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) : 0;
+  uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
+  return ((th_pend | gl_pend) & ~mask) != 0;
+}
+
+bool guest_sigchld_autoreap() {
+  return g_sigchld_autoreap.load(std::memory_order_acquire);
+}
+
 void guest_signals_set_mask(ThreadHost* th, uint32_t dmask) {
   dmask &= ~kUncatchableDarwinMask;
   if (th) th->guest_sigmask = dmask;
@@ -1275,6 +1351,10 @@ void guest_signals_reset_default(uint32_t dmask) {
   for (int dsig : kDeliverableDarwinSigs) {
     if (!(dmask & (1u << (dsig - 1)))) continue;
     g_guest_actions[dsig] = {};
+    if (dsig == 20) {
+      g_sigchld_autoreap.store(false, std::memory_order_release);
+      g_sigchld_caught.store(false, std::memory_order_release);
+    }
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) signal(lsig, SIG_DFL);
   }
@@ -1283,9 +1363,11 @@ void guest_signals_reset_default(uint32_t dmask) {
 void guest_signals_on_fork(ThreadHost* th) {
   g_sigact_lock.store(0, std::memory_order_relaxed);
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);
+  g_need_reap_children.store(false, std::memory_order_relaxed);
   if (th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
+    th->can_restart = 0;
   }
 }
 
@@ -1295,6 +1377,10 @@ void guest_signals_on_exec(ThreadHost* th) {
     for (int dsig = 1; dsig <= 31; ++dsig) {
       if (g_guest_actions[dsig].handler > 1) {
         g_guest_actions[dsig] = {};
+        if (dsig == 20) {
+          g_sigchld_autoreap.store(false, std::memory_order_release);
+          g_sigchld_caught.store(false, std::memory_order_release);
+        }
         if (is_deliverable_darwin_sig(dsig)) {
           int lsig = proc::darwin_signal_to_linux(dsig);
           if (lsig > 0) signal(lsig, SIG_DFL);
@@ -1303,9 +1389,11 @@ void guest_signals_on_exec(ThreadHost* th) {
     }
   }
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);
+  g_need_reap_children.store(false, std::memory_order_relaxed);
   if (th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
+    th->can_restart = 0;
     th->on_altstack = 0;
     th->altstack_sp = 0;
     th->altstack_size = 0;

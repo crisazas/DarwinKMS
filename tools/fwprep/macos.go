@@ -1005,15 +1005,7 @@ func pruneMacLaunchd(root string) error {
 		// UserEventAgent-Aqua) so launchd starts it immediately at Aqua session bootstrap instead
 		// of deferring it behind loginwindow's 60-second RunAtLoad / Login Items barrier.
 		if _, err := os.Stat(filepath.Join(root, "Library/Application Support/iDroid/desktop-init.rb")); err == nil {
-			lds["/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"] = map[string]any{
-				"Label":                  "dev.idroid.macos.desktop",
-				"LimitLoadToSessionType": "Aqua",
-				"ProcessType":            "Interactive",
-				"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
-				"KeepAlive":              true,
-				"StandardOutPath":        "/dev/null",
-				"StandardErrorPath":      "/dev/null",
-			}
+			lds["/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"] = macDesktopAgentSpec()
 		}
 	}
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -1134,6 +1126,68 @@ func pruneMacLaunchd(root string) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func macDesktopAgentSpec() map[string]any {
+	return map[string]any{
+		"Label":                  "dev.idroid.macos.desktop",
+		"LimitLoadToSessionType": "Aqua",
+		"ProcessType":            "Interactive",
+		"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
+		"KeepAlive":              true,
+		"StandardOutPath":        "/dev/null",
+		"StandardErrorPath":      "/dev/null",
+	}
+}
+
+func installMacDesktopAgent(root string) error {
+	_ = os.Remove(filepath.Join(root, "Library/LaunchAgents/dev.idroid.macos.desktop.plist"))
+	sysAgentPath := filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist")
+	if err := os.MkdirAll(filepath.Dir(sysAgentPath), 0o755); err != nil {
+		return err
+	}
+	b, err := plist.Marshal(macDesktopAgentSpec(), plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(sysAgentPath, b); err != nil {
+		return err
+	}
+	return os.Chmod(sysAgentPath, 0o444)
+}
+
+// ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
+// discarding unrelated preferences already present in each dictionary.
+func ensureMacFramebufferPrefs(root string) error {
+	for _, p := range []string{
+		"Library/Preferences/.GlobalPreferences.plist",
+		"private/var/empty/Library/Preferences/.GlobalPreferences.plist",
+		"Library/Preferences/com.apple.windowserver.plist",
+	} {
+		dst := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		dict := map[string]any{}
+		if raw, err := os.ReadFile(dst); err == nil && len(raw) > 0 {
+			var existing map[string]any
+			if _, uerr := plist.Unmarshal(raw, &existing); uerr == nil && existing != nil {
+				dict = existing
+			}
+		}
+		dict["CAUseSWCursor"] = true
+		dict["CAEnableDeepFramebuffer"] = false
+		dict["CADeviceUseCIF10"] = false
+		b, err := plist.Marshal(dict, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(dst, b); err != nil {
+			return err
+		}
+		_ = os.Chmod(dst, 0o644)
 	}
 	return nil
 }
@@ -1417,21 +1471,8 @@ func prepareMacOSData(root string) error {
 	// Software cursor + 8-bit BGRA framebuffer: without CAEnableDeepFramebuffer=false and
 	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
 	// which ikernel's single-plane framebuffer presenter rejects.
-	wsPrefs := map[string]any{
-		"CAUseSWCursor":           true,
-		"CAEnableDeepFramebuffer": false,
-		"CADeviceUseCIF10":        false,
-	}
-	for _, p := range []string{
-		"Library/Preferences/.GlobalPreferences.plist",
-		"private/var/empty/Library/Preferences/.GlobalPreferences.plist",
-		"Library/Preferences/com.apple.windowserver.plist",
-	} {
-		dst := filepath.Join(root, p)
-		if err := writePlist(dst, wsPrefs); err != nil {
-			return err
-		}
-		_ = os.Chmod(dst, 0o644)
+	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
 	}
 
 	// 5. Desktop volume icon, pre-scaled wallpaper, and Aqua backdrop helper.
@@ -1456,38 +1497,18 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 	_ = os.Chmod(desktopScript, 0o755)
-	desktopAgent := map[string]any{
-		"Label":                  "dev.idroid.macos.desktop",
-		"LimitLoadToSessionType": "Aqua",
-		"ProcessType":            "Interactive",
-		"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
-		"KeepAlive":              true,
-		"StandardOutPath":        "/dev/null",
-		"StandardErrorPath":      "/dev/null",
-	}
-	// Install in /System/Library/LaunchAgents so launchd starts the backdrop alongside Dock
-	// and Finder instead of gating it behind BTM's 60-second third-party Login Items timeout.
-	_ = os.Remove(filepath.Join(root, "Library/LaunchAgents/dev.idroid.macos.desktop.plist"))
-	sysAgentPath := filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist")
-	_ = os.Remove(sysAgentPath)
-	if err := writeXMLPlist(sysAgentPath, desktopAgent); err != nil {
-		return err
-	}
-	_ = os.Chmod(sysAgentPath, 0o444)
 
 	// Remove postfixsetup shell script job from the Data volume template (not needed in guest).
 	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
 
 	// 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
-	// then strip write bits from sealed System backing files.
+	// install the desktop backdrop agent atomically, and seal System backing files.
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
-	// Re-install dev.idroid.macos.desktop.plist after pruneMacLaunchd rebuilds LaunchAgents.
-	if err := writeXMLPlist(sysAgentPath, desktopAgent); err != nil {
+	if err := installMacDesktopAgent(root); err != nil {
 		return err
 	}
-	_ = os.Chmod(sysAgentPath, 0o444)
 	return sealMacSystemFiles(root)
 }
 
@@ -1556,27 +1577,13 @@ func repairMacOSData(root string) error {
 	}
 	_ = os.Chmod(setupDone, 0o644)
 
-	wsPrefs := map[string]any{
-		"CAUseSWCursor":           true,
-		"CAEnableDeepFramebuffer": false,
-		"CADeviceUseCIF10":        false,
-	}
-	for _, p := range []string{
-		"Library/Preferences/.GlobalPreferences.plist",
-		"private/var/empty/Library/Preferences/.GlobalPreferences.plist",
-		"Library/Preferences/com.apple.windowserver.plist",
-	} {
-		dst := filepath.Join(root, p)
-		if err := writePlist(dst, wsPrefs); err != nil {
-			return err
-		}
-		_ = os.Chmod(dst, 0o644)
+	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
 	}
 	for _, p := range []string{
 		"Library/Preferences/FeatureFlags/Domain/MenuBar.plist",
 		"Library/Preferences/FeatureFlags/Domain/IconServices.plist",
 		"Library/Preferences/FeatureFlags/Domain/NeptuneWallpaper.plist",
-		"Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Users/darwin/Library/Preferences/loginwindow.plist",
 		"Users/darwin/Library/Preferences/com.apple.loginwindow.plist",
@@ -1589,27 +1596,14 @@ func repairMacOSData(root string) error {
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)
 
 	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))
-	_ = os.Remove(filepath.Join(root, "Library/LaunchAgents/dev.idroid.macos.desktop.plist"))
 
 	if _, err := os.Stat(filepath.Join(root, "System/Library/xpc/launchd.plist")); err == nil {
 		if err := pruneMacLaunchd(root); err != nil {
 			return err
 		}
-		desktopAgent := map[string]any{
-			"Label":                  "dev.idroid.macos.desktop",
-			"LimitLoadToSessionType": "Aqua",
-			"ProcessType":            "Interactive",
-			"ProgramArguments":       []string{"/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"},
-			"KeepAlive":              true,
-			"StandardOutPath":        "/dev/null",
-			"StandardErrorPath":      "/dev/null",
-		}
-		sysAgentPath := filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist")
-		_ = os.Remove(sysAgentPath)
-		if err := writeXMLPlist(sysAgentPath, desktopAgent); err != nil {
+		if err := installMacDesktopAgent(root); err != nil {
 			return err
 		}
-		_ = os.Chmod(sysAgentPath, 0o444)
 	}
 	return nil
 }

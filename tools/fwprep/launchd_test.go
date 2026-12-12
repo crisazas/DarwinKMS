@@ -511,29 +511,40 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		"System/Library/xpc",
 		"System/Library/LaunchDaemons",
 		"System/Library/LaunchAgents",
+		"usr/bin",
 		"usr/libexec",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(root, "usr/bin/ruby"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(root, "usr/libexec/stub"), []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"), map[string]any{
-		"LaunchDaemons": map[string]any{},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	writeAgent := func(name, label string) {
-		p := filepath.Join(root, "System/Library/LaunchAgents", name)
-		if err := writeXMLPlist(p, map[string]any{
+	agentSpec := func(label string) map[string]any {
+		return map[string]any{
 			"Label":        label,
 			"Program":      "/usr/libexec/stub",
 			"RunAtLoad":    true,
 			"KeepAlive":    true,
 			"LaunchEvents": map[string]any{"x": true},
-		}); err != nil {
+		}
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"), map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchAgents/com.apple.Finder.plist":    agentSpec("com.apple.Finder"),
+			"/System/Library/LaunchAgents/com.apple.Siri.plist":      agentSpec("com.apple.Siri.agent"),
+			"/System/Library/LaunchAgents/com.apple.someother.plist": agentSpec("com.apple.someother"),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeAgent := func(name, label string) {
+		p := filepath.Join(root, "System/Library/LaunchAgents", name)
+		if err := writeXMLPlist(p, agentSpec(label)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -625,5 +636,40 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	lds, _ := cacheDoc["LaunchDaemons"].(map[string]any)
 	if lds["/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"] == nil {
 		t.Error("desktop backdrop agent not registered in launchd.plist")
+	}
+	if lds["/System/Library/LaunchAgents/com.apple.Siri.plist"] != nil {
+		t.Error("disabled agent Siri was not removed from launchd.plist")
+	}
+	if cachedFinder, _ := lds["/System/Library/LaunchAgents/com.apple.Finder.plist"].(map[string]any); cachedFinder["RunAtLoad"] != true {
+		t.Errorf("core agent Finder lost RunAtLoad in launchd.plist: %#v", cachedFinder)
+	}
+	if cachedOther, _ := lds["/System/Library/LaunchAgents/com.apple.someother.plist"].(map[string]any); cachedOther["RunAtLoad"] != nil || cachedOther["KeepAlive"] != nil {
+		t.Errorf("non-core agent was not stripped in launchd.plist: %#v", cachedOther)
+	}
+
+	// Verify repairMacOSData preserves unrelated user/system preferences while updating FB keys.
+	gpPath := filepath.Join(root, "Library/Preferences/.GlobalPreferences.plist")
+	if err := writePlist(gpPath, map[string]any{
+		"AppleInterfaceStyle":     "Dark",
+		"CAEnableDeepFramebuffer": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repairMacOSData(root); err != nil {
+		t.Fatalf("repairMacOSData: %v", err)
+	}
+	rawGP, err := os.ReadFile(gpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gp map[string]any
+	if _, err := plist.Unmarshal(rawGP, &gp); err != nil {
+		t.Fatal(err)
+	}
+	if gp["AppleInterfaceStyle"] != "Dark" {
+		t.Errorf("repairMacOSData discarded sentinel preference: %#v", gp)
+	}
+	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != true {
+		t.Errorf("repairMacOSData did not enforce 8-bit FB prefs: %#v", gp)
 	}
 }
