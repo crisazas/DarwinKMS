@@ -1653,37 +1653,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_sigsuspend: case B_sigsuspend_nocancel: {
-      // No guest signals are delivered yet: the thread waits for good (dispatch_main).
-      static uint32_t never = 0;
-      while (true) syscall(SYS_futex, &never, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+      int err = guest_sigsuspend(c.th, static_cast<uint32_t>(a[0]));
+      return err ? Sys::fail(err) : Sys::ok();
     }
     case B_sigaction: {
-      // Guest handler delivery is not implemented yet, but propagate SIG_DFL/SIG_IGN on
-      // signals whose disposition directly controls Linux kernel behavior (pipes and tty job control).
-      int dsig = static_cast<int>(a[0]);
-      int lsig = proc::darwin_signal_to_linux(dsig);
-      bool sync_host = (lsig == SIGPIPE || lsig == SIGTTOU || lsig == SIGTTIN || lsig == SIGTSTP);
-      if (a[2]) {
-        memset(gp<uint8_t>(a[2]), 0, 16);
-        if (sync_host) {
-          struct sigaction old_sa{};
-          if (sigaction(lsig, nullptr, &old_sa) == 0 && old_sa.sa_handler == SIG_IGN) {
-            uint64_t ign = 1;
-            memcpy(gp<uint8_t>(a[2]), &ign, 8);
-          }
-        }
-      }
-      if (sync_host && a[1]) {
-        uint64_t h = 0;
-        memcpy(&h, gp<uint8_t>(a[1]), 8);
-        if (h == 0 || h == 1) signal(lsig, h == 1 ? SIG_IGN : SIG_DFL);
-      }
-      return Sys::ok();
+      int err = guest_sigaction(static_cast<int>(a[0]), a[1], a[2]);
+      return err ? Sys::fail(err) : Sys::ok();
     }
-    case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
+    case B_sigprocmask: case B___pthread_sigmask: {
+      int err = guest_sigprocmask(c.th, static_cast<int>(a[0]), a[1], a[2]);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
+    case B_sigaltstack: {
+      int err = guest_sigaltstack(c.th, a[0], a[1]);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
     case B___sigwait:
-      // Guest signal delivery is not there yet; record nothing, succeed.
-      if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2]) memset(gp<uint8_t>(a[2]), 0, 4);
       return Sys::ok();
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:

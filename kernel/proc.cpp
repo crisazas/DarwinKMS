@@ -349,6 +349,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   th->call_state = 0;
   th->suspend_count = 0;
   th->stopped = 0;
+  guest_signals_on_exec(th);
 
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
@@ -654,7 +655,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
     }
   }
-  (void)sigmask;
   bool setexec = flags & 0x40;
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup) {
@@ -872,10 +872,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
-  if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset forwarded signals to SIG_DFL
-    for (int dsig : {13 /*SIGPIPE*/, 18 /*SIGTSTP*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/}) {
-      if (sigdefault & (1u << (dsig - 1))) signal(darwin_signal_to_linux(dsig), SIG_DFL);
-    }
+  if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset specified signals to SIG_DFL
+    guest_signals_reset_default(sigdefault);
+  }
+  if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
+    guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
   exec_image(gpath, argv, envp);
@@ -943,6 +944,7 @@ trap::Sys fork() {
     th->host_tid = static_cast<int32_t>(gettid());
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
+    guest_signals_on_fork(th);
   }
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
@@ -1239,7 +1241,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
           shm::wake_all(&p.suspend_seq);
         }
-        if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT)
+        if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
+            !guest_signal_is_caught(static_cast<int>(a[1])))
           continue;
         targets[ntargets++] = p.host_pid;
       }
@@ -1275,8 +1278,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
       shm::wake_all(&p->suspend_seq);
     }
   }
-  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT) {
-    ILOG(kMissing, "kill(self, %d): guest signal delivery not implemented", static_cast<int>(a[1]));
+  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
+      !guest_signal_is_caught(static_cast<int>(a[1]))) {
+    ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
