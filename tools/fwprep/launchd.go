@@ -450,18 +450,24 @@ var watchDisabledLabels = []string{
 	"com.apple.locationd",
 }
 
-// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
-func isWatch(root string) bool {
+// productName returns SystemVersion.plist's ProductName for root, or "" if unavailable.
+func productName(root string) string {
 	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
 	if err != nil {
-		return false
+		return ""
 	}
 	var sv struct{ ProductName string }
 	if _, err := plist.Unmarshal(b, &sv); err != nil {
-		return false
+		return ""
 	}
-	return sv.ProductName == "Watch OS"
+	return sv.ProductName
 }
+
+// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
+func isWatch(root string) bool { return productName(root) == "Watch OS" }
+
+// isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
+func isMac(root string) bool { return productName(root) == "macOS" }
 
 // disabledLabels are the labels disabled on the root's kind of device.
 func disabledLabels(watch bool) []string {
@@ -598,6 +604,11 @@ func jobCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
+	// so `fwprep job` only refreshes shared-cache patches for roots prepared by an older build.
+	if isMac(*root) {
+		return refreshMacCachePatches(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig

@@ -32,6 +32,7 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            daemonJobs(c, root);
             timeZone(root);
             return;
         }
