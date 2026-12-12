@@ -436,7 +436,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   return true;
 }
 
-void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
+__attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
   if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
       (g_sigchld_autoreap.load(std::memory_order_acquire) &&
        !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
@@ -509,9 +509,17 @@ inline void call_enter(ThreadHost* th, ucontext_t* uc) {
 
 inline void call_leave(ThreadHost* th, ucontext_t* uc) {
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
-  if (was == 2 || load(&th->suspend_count) > 0) park(th, uc);
+  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) park(th, uc);
   th->in_call = nullptr;
-  deliver_pending_guest_signal(th, uc);
+  // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
+  // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
+  const uint32_t work =
+      __atomic_load_n(&th->pending_sigs, __ATOMIC_RELAXED) |
+      g_pending_guest_sigs.load(std::memory_order_relaxed) |
+      static_cast<uint32_t>(g_need_reap_children.load(std::memory_order_relaxed)) |
+      static_cast<uint32_t>(g_sigchld_autoreap.load(std::memory_order_relaxed)) |
+      th->can_restart | th->has_sigsuspend_restore;
+  if (__builtin_expect(work != 0, 0)) deliver_pending_guest_signal(th, uc);
 }
 
 }  // namespace
