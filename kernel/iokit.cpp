@@ -889,57 +889,6 @@ void add_vibrator() {
   logf("iokit: published vibrator IOService (backed by Linux EV_FF)");
 }
 
-void sync_display_timing() {
-  if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
-  auto find_mut = [](Value& dict, const char* key) -> Value* {
-    if (dict.t != Value::kDict) return nullptr;
-    for (auto& kv : dict.dict)
-      if (kv.first == key) return &kv.second;
-    return nullptr;
-  };
-  const uint32_t w = kPanelWidth;
-  const uint32_t h = kPanelHeight;
-  const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
-  const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
-  for (auto& n : g_nodes) {
-    if (n.cls != "IOMobileFramebufferShim") continue;
-    Value* timings = find_mut(n.props, "TimingElements");
-    if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
-    Value& elem = timings->arr[0];
-    if (g_panel_width && g_panel_height) {
-      if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
-        hw_set_prop(*ha, "Active", hw_num(w, 32));
-        hw_set_prop(*ha, "Total", hw_num(w + 80, 32));
-      }
-      if (Value* va = find_mut(elem, "VerticalAttributes")) {
-        hw_set_prop(*va, "Active", hw_num(h, 32));
-        hw_set_prop(*va, "Total", hw_num(h + 60, 32));
-      }
-      hw_set_prop(n.props, "IOFBTransform", hw_num(w > h ? 0 : 3, 32));
-      if (Value* da = find_mut(n.props, "DisplayAttributes")) {
-        if (Value* pa = find_mut(*da, "ProductAttributes")) {
-          uint32_t w_cm = std::max(1u, static_cast<uint32_t>((uint64_t)w * 254 / (ppi * 100)));
-          uint32_t h_cm = std::max(1u, static_cast<uint32_t>((uint64_t)h * 254 / (ppi * 100)));
-          hw_set_prop(*pa, "MaxHorizontalImageSize", hw_num(w_cm, 32));
-          hw_set_prop(*pa, "MaxVerticalImageSize", hw_num(h_cm, 32));
-        }
-      }
-    }
-    if (hz) {
-      uint64_t rate16 = static_cast<uint64_t>(hz) << 16;
-      if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
-        hw_set_prop(*ha, "SyncRate", hw_num(rate16, 32));
-        hw_set_prop(*ha, "PreciseSyncRate", hw_num(rate16, 32));
-      }
-      if (Value* va = find_mut(elem, "VerticalAttributes")) {
-        hw_set_prop(*va, "SyncRate", hw_num(rate16, 32));
-        hw_set_prop(*va, "PreciseSyncRate", hw_num(rate16, 32));
-      }
-      hw_set_prop(n.props, "IOMFBDisplayRefresh", hw_num(hz, 32));
-    }
-  }
-}
-
 // What the actuator's driver publishes when the actuator's firmware runs. The audio server
 // starts its haptic server (com.apple.audio.hapticd) at the first match of this class and not
 // before, so without the service every haptic ends at a connection nobody accepts. The
