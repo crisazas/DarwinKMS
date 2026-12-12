@@ -240,6 +240,20 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
+  // Android writes the host-side FIFO. Only the guest installer gets a read endpoint.
+  // Keep it outside the mounted root: guest and host share a Linux uid.
+  if (!strcmp(host_path, "/dev/idroid-quick-actions")) {
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_RDONLY)
+      return Sys::fail(d::EACCES_);
+    char fifo[path::kMax];
+    if (snprintf(fifo, sizeof fifo, "%s/../quick-actions.fifo", path::root()) >= static_cast<int>(sizeof fifo))
+      return Sys::fail(d::ENAMETOOLONG_);
+    if (mkfifo(fifo, 0600) != 0 && errno != EEXIST) return Sys::fail(d::err(errno));
+    struct stat st;
+    if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
+      return Sys::fail(d::EACCES_);
+    return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
+  }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);

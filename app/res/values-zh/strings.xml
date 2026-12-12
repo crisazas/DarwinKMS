@@ -11,9 +11,10 @@
     <string name="retry">重新检测</string>
 
     <string name="welcome_title">欢迎使用 DarwinKMS</string>
-    <string name="welcome_body">DarwinKMS 在这个 App 里运行 iPhone 的系统 iOS。\n\n第一次启动前，App 会检查这台设备，然后从 Apple 的服务器下载 iOS 固件（约 %1$s）并做准备。固件是 Apple 的软件，下载即表示你同意按 Apple 的许可协议使用它。\n\n这些只需要做一次，比较花时间。下载期间可以离开 App。</string>
+    <string name="welcome_body">DarwinKMS 在这个 App 里运行 iPhone 的系统 iOS。</string>
+    <string name="welcome_note">固件从 Apple 的服务器下载并做准备，只需一次，期间可以离开 App。固件是 Apple 的软件，下载即表示你同意按 Apple 的许可协议使用它。</string>
     <string name="welcome_start">开始</string>
-    <string name="welcome_choose">选择要运行的设备。其他设备以后可以在设置里添加。</string>
+    <string name="welcome_choose">选择要运行的系统。其他系统以后可以在设置里添加。</string>
     <string name="welcome_download">需下载 %1$s</string>
     <string name="welcome_installed">已安装</string>
 
@@ -149,11 +150,11 @@
     <string name="settings_device_switch">切换到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
     <string name="settings_pip">画中画</string>
-    <string name="settings_pip_on">开：返回安卓桌面时，在小窗中显示 iPhone</string>
-    <string name="settings_pip_off">关：返回安卓桌面时，将 iPhone 放到后台</string>
+    <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
+    <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
-    <string name="settings_watch_charger_on">开：随手机充电，闲置时进入床头钟模式</string>
-    <string name="settings_watch_charger_off">关：戴在手上，使用电池</string>
+    <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
+    <string name="settings_watch_charger_off">戴在手上，使用电池</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
@@ -199,4 +200,13 @@
     <string name="diag_host">可用内存  %1$d / %2$d MiB\n安卓温控状态  %3$s</string>
     <string name="diag_boot">启动至今  %1$s\n进程启动  %2$s\n面板连接  %3$s\n首次观测到画面  %4$s\n桌面就绪信号  %5$s\n请求渲染模式  %9$s\n\n距上次画面更新  %6$s\n最近采样  %7$s fps（%8$s 前）\n\n仅面板可见时采样。静止画面可能没有更新。</string>
     <string-array name="diag_heat"><item>正常</item><item>轻度</item><item>中度</item><item>严重</item><item>临界</item><item>紧急</item><item>关机</item></string-array>
+
+    <string name="exit_title">最近一次客体异常</string>
+    <string name="exit_detail">预览本地摘要，不含日志和截图</string>
+    <string name="exit_empty">暂无异常记录。</string>
+    <string name="exit_share">分享摘要</string>
+    <string name="exit_clear">删除</string>
+    <string name="exit_launch">内核启动失败</string>
+    <string name="exit_status">客体运行 %1$d 秒后退出（状态码 %2$d）\n最后的日志类别（可能无关）— %3$s</string>
+    <string-array name="exit_categories"><item>未知</item><item>客体断点</item><item>内核错误</item><item>异常中止</item><item>进程退出</item></string-array>
 </resources>

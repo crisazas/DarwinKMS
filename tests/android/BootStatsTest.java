@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-package dev.idroid.panel;
+package dev.darwinkms.panel;
 
 public class BootStatsTest {
     public static void main(String[] args) {

@@ -3,8 +3,6 @@ package dev.darwinkms.panel;
 
 import android.app.Activity;
 import android.app.Dialog;
-import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
@@ -27,6 +25,7 @@ final class InstallHistory {
     private final ProgressBar progress;
     private final float scale;
     private final Dialog dialog;
+    private final Ui ui;
     private String last;
 
     static void show(Activity a) {
@@ -35,13 +34,15 @@ final class InstallHistory {
 
     private InstallHistory(Activity a) {
         activity = a;
+        ui = new Ui(a);
         device = Device.current(a);
         jobs = new InstallJobs(device.home(a));
         scale = a.getResources().getDisplayMetrics().density;
         rows = column();
         progress = new ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
         progress.setIndeterminate(true);
-        dialog = new Dialog(a, android.R.style.Theme_Material_Dialog_NoActionBar);
+        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ui.accent));
+        dialog = new Dialog(a, R.style.Idroid_Dialog);
     }
 
     private int dp(int n) { return Math.round(n * scale); }
@@ -66,24 +67,20 @@ final class InstallHistory {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout card = column();
         card.setPadding(dp(20), dp(17), dp(20), dp(6));
-        label(card, activity.getString(R.string.ipa_history), 19, Color.WHITE).setGravity(Gravity.CENTER);
+        label(card, activity.getString(R.string.ipa_history), 19, ui.textPrimary).setGravity(Gravity.CENTER);
         card.addView(progress, -1, dp(12));
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(rows, -1, -2);
         card.addView(scroll, new LinearLayout.LayoutParams(-1, -2, 1));
-        label(card, activity.getString(R.string.ipa_note), 12, 0xffbdc6d3);
-        TextView close = label(card, activity.getString(android.R.string.ok), 16, 0xff9bcaff);
+        label(card, activity.getString(R.string.ipa_note), 12, ui.textSecondary);
+        TextView close = label(card, activity.getString(android.R.string.ok), 16, ui.accent);
         close.setMinHeight(dp(48));
         close.setGravity(Gravity.CENTER);
         close.setOnClickListener(v -> dialog.dismiss());
         dialog.setContentView(card);
         Window w = dialog.getWindow();
-        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xf0434a57, 0xf51c1e27});
-        bg.setCornerRadius(dp(24));
-        bg.setStroke(1, 0x77ffffff);
-        w.setBackgroundDrawable(bg);
-        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(18));
+        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
         ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
         dialog.setOnDismissListener(d -> timer.shutdownNow());
         w.getDecorView().addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
@@ -116,7 +113,7 @@ final class InstallHistory {
         last = state.toString();
         rows.removeAllViews();
         boolean active = false;
-        if (all.isEmpty()) label(rows, activity.getString(R.string.ipa_none), 15, Color.WHITE);
+        if (all.isEmpty()) label(rows, activity.getString(R.string.ipa_none), 15, ui.textPrimary);
         for (InstallJobs.Job j : all) {
             View line = new View(activity);
             line.setBackgroundColor(0x33ffffff);
@@ -126,18 +123,27 @@ final class InstallHistory {
             rows.addView(item, -1, -2);
             boolean running = !j.finished() && !"recovery".equals(j.stage);
             active |= running;
-            int color = running ? 0xffa9ceff : "installed".equals(j.stage) ? 0xff7eeab1 : 0xffffbb92;
-            TextView name = label(item, j.name, 16, Color.WHITE);
+            int color = running ? ui.textPrimary : stageColor(j.stage);
+            TextView name = label(item, j.name, 16, ui.textPrimary);
             name.setMaxLines(2);
             name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             label(item, device.words(activity.getString(stage(j.stage))).toString(), 15, color);
             String time = j.id.substring(4,6) + "/" + j.id.substring(6,8) + "  " + j.id.substring(9,11)
                     + ":" + j.id.substring(11,13) + ":" + j.id.substring(13,15);
             if (j.bytes > 0) time += "   ·   " + activity.getString(R.string.ipa_unpacked, Setup.bytes(j.bytes));
-            label(item, time, 12, 0xffc1cada);
-            if (!j.detail.isEmpty()) label(item, detail(j.detail), 13, 0xffffd9bd);
+            label(item, time, 12, ui.textSecondary);
+            if (!j.detail.isEmpty()) label(item, detail(j.detail), 13, ui.warn);
         }
         progress.setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    /** The palette's colour for a stage that is not running: done, failed, or in between. */
+    private int stageColor(String stage) {
+        switch (stage) {
+            case "installed": return ui.ok;
+            case "failed": case "invalid": case "unpack_failed": return ui.error;
+            default: return ui.warn;
+        }
     }
 
     private String detail(String s) {

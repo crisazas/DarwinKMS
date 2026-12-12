@@ -25,6 +25,7 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <notify.h>
@@ -37,8 +38,16 @@
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
+- (BOOL)openApplicationWithBundleID:(NSString *)identifier;
 - (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)system internal:(BOOL)internal user:(BOOL)user;
+- (BOOL)openSensitiveURL:(NSURL*)url withOptions:(NSDictionary*)options;
 - (BOOL)applicationIsInstalled:(NSString*)bundleID;
+@end
+
+@interface IDroidAXServer : NSObject
++ (instancetype)server;
+- (BOOL)showControlCenter:(BOOL)show;
+- (BOOL)showNotificationCenter:(BOOL)show;
 @end
 
 @interface MCMContainer : NSObject
@@ -381,8 +390,90 @@ static void scan(void) {
   }
 }
 
+// Only fixed actions and Settings pages are accepted.
+static void runAction(char command) {
+  if (command == 'C' || command == 'N') {
+    // SpringBoard presents these in the current interface orientation, without touching the app.
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
+    });
+    Class cls = NSClassFromString(@"AXSpringBoardServer");
+    IDroidAXServer *server = [cls respondsToSelector:@selector(server)] ? [cls server] : nil;
+    BOOL ok = command == 'C'
+        ? ([server respondsToSelector:@selector(showControlCenter:)] && [server showControlCenter:YES])
+        : ([server respondsToSelector:@selector(showNotificationCenter:)] && [server showNotificationCenter:YES]);
+    if (!ok) alert(@"Guest quick actions", @"SpringBoard could not open the requested center.");
+    return;
+  }
+  if (command=='E') {
+    void *ax=dlopen("/usr/lib/libAccessibility.dylib",RTLD_LAZY);
+    void (*enable)(Boolean)=ax?dlsym(ax,"_AXSAssistiveTouchSetEnabled"):NULL;
+    if (enable) {
+      // The bridge runs as root. Apply the preference to the mobile session as well.
+      CFStringRef domain=CFSTR("com.apple.Accessibility"), user=CFSTR("mobile");
+      for (NSString *key in @[@"AssistiveTouchEnabled", @"AssistiveTouchUIEnabled"])
+        CFPreferencesSetValue((__bridge CFStringRef)key,kCFBooleanTrue,domain,user,kCFPreferencesAnyHost);
+      CFPreferencesSynchronize(domain,user,kCFPreferencesAnyHost);
+      enable(true);
+      void (*enableUI)(Boolean)=dlsym(ax,"_AXSAssistiveTouchSetUIEnabled");
+      if(enableUI) enableUI(true);
+      CFStringRef *changed=(CFStringRef*)dlsym(ax,"kAXSAssistiveTouchEnabledNotification");
+      if(changed && *changed) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),*changed,NULL,NULL,true);
+      return;
+    }
+    command='A'; // An older firmware may expose only the Settings pane.
+  }
+  NSString *page = command=='W' ? @"WIFI" : command=='L' ? @"Privacy&path=LOCATION" : command=='A' ? @"ACCESSIBILITY&path=TOUCH_REACHABILITY_TITLE/AIR_TOUCH_TITLE" : nil;
+  if (!page) return;
+  NSURL *url = [NSURL URLWithString:[@"prefs:root=" stringByAppendingString:page]];
+  dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
+  LSApplicationWorkspace *ws=[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+  BOOL ok=[ws respondsToSelector:@selector(openSensitiveURL:withOptions:)] && [ws openSensitiveURL:url withOptions:@{}];
+  if(!ok) {
+    void *framework=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",RTLD_LAZY);
+    Boolean (*openSettingsURL)(CFURLRef,Boolean)=framework?dlsym(framework,"SBSOpenSensitiveURLAndUnlock"):NULL;
+    if(openSettingsURL) {
+      openSettingsURL((__bridge CFURLRef)url, false);
+    }
+  }
+}
+
+// The host closes its writer after each action. Keep a reader alive across every
+// handover so a second writer can never drop a command into a disappearing pipe.
+static void watchControls(void) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    const char *path = "/dev/idroid-quick-actions";
+    struct pollfd p = {open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC), POLLIN, 0};
+    while (p.fd >= 0) {
+      if (poll(&p, 1, -1) < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (p.revents & (POLLERR | POLLNVAL)) break;
+      if (p.revents & POLLIN) {
+        char commands[64];
+        ssize_t n = read(p.fd, commands, sizeof commands);
+        if (n < 0 && errno != EINTR && errno != EAGAIN) break;
+        for (ssize_t i = 0; i < n; ++i) @autoreleasepool { runAction(commands[i]); }
+      }
+      if (p.revents & POLLHUP) {
+        // A fresh Linux FIFO reader waits for the next writer without polling the old HUP.
+        // Open it before closing the old one: unread bytes stay in the same kernel pipe.
+        int next;
+        do { next = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+        close(p.fd);
+        p.fd = next;
+      }
+    }
+    if (p.fd >= 0) close(p.fd);
+    NSLog(@"guest quick action reader stopped");
+  });
+}
+
 int main(void) {
   @autoreleasepool {
+    watchControls();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];
@@ -399,7 +490,16 @@ int main(void) {
       scan();
       char buf[64];
       if (fd < 0) sleep(10);
-      else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) return 1;  // launchd starts it again
+      else {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno != EINTR) return 1;  // launchd starts it again
+        // An explicit request can only open our own app. Text never travels via the IPA inbox.
+        if (n > 0 && memchr(buf, 'C', n)) @autoreleasepool {
+          LSApplicationWorkspace *ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+          if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)])
+            [ws openApplicationWithBundleID:@"dev.idroid.clip"];
+        }
+      }
     }
   }
 }
