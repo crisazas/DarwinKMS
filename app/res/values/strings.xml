@@ -13,7 +13,7 @@
     <string name="retry">Check again</string>
 
     <string name="welcome_title">Welcome to iDroid</string>
-    <string name="welcome_body">iDroid runs the system of an iPhone, iOS, inside this app.\n\nBefore the first start the app checks this device, then downloads the iOS firmware from Apple\'s servers (about %1$s) and prepares it. The firmware is Apple\'s software: by downloading it you agree to use it under Apple\'s license.\n\nThis takes a while once. You can leave the app during the download.</string>
+    <string name="welcome_body">iDroid runs iOS, the operating system for iPhone, inside this app.\n\nBefore the first start the app checks this device, then downloads the iOS firmware from Apple\'s servers (about %1$s) and prepares it. The firmware is Apple\'s software: by downloading it you agree to use it under Apple\'s license.\n\nThis takes a while once. You can leave the app during the download.</string>
     <string name="welcome_start">Start</string>
 
     <string name="device_title">This device</string>

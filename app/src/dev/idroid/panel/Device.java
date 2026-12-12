@@ -10,11 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The devices this app can be: an iPhone, as always, an Apple Watch or an iPad. Each has its
- * own firmware (one build, for one model; tools/fwprep/install.go has the same members) and
- * its own place under files/: the phone's is files/ itself, where it always was, the watch's
- * files/watch/, the iPad's files/pad/. One runs at a time; the settings choose which (the
- * file files/device names it, absent for the phone).
+ * Each device has its own firmware (tools/fwprep/install.go lists the same members).
+ * The iPhone uses files/ itself. Apple Watch, iPad and Mac use files/watch/, files/pad/
+ * and files/mac/ respectively. Settings selects one device at a time and records its
+ * model in files/device, absent for the phone.
  */
 enum Device {
     PHONE("iPhone14,7", "iPhone 14", "iPhone", "iOS", "27.2.1", "24B156", null,
