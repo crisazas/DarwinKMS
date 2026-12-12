@@ -105,6 +105,25 @@ void dispatch(ucontext_t* uc) {
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
   if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
+  if (n == gen::B_sigreturn) {
+    int err = 0;
+    if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
+      ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
+           (unsigned long long)a[0], (unsigned long long)a[1],
+           (unsigned long long)uc->uc_mcontext.pc);
+      return;
+    }
+    constexpr uint64_t kCarry = 1ull << 29;
+    if (err) {
+      x[0] = static_cast<uint64_t>(err);
+      uc->uc_mcontext.pstate |= kCarry;
+    } else {
+      x[0] = 0;
+      x[1] = 0;
+      uc->uc_mcontext.pstate &= ~kCarry;
+    }
+    return;
+  }
   Sys r = bsd(c, n, a);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
