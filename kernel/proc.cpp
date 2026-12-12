@@ -106,6 +106,29 @@ int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
 
+// Under the process lock, claim the task once. The IPC slot and the process
+// table entry have independent lifetimes. Destroy the task after unlocking.
+int take_task(Proc& p) {
+  if (p.task_gone) return -1;
+  p.task_gone = true;
+  return p.task;
+}
+
+// A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
+// or a concurrent wait4 may already have retired the task or the process.
+void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
+  int task;
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[pslot];
+    if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
+    p.exited = true;
+    p.used = false;
+    task = take_task(p);
+  }
+  if (task >= 0) ipc::task_destroy(task, pid);
+}
+
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
 // cut it off.
 void set_comm(Proc& p, const char* full_path) {
@@ -358,7 +381,8 @@ void on_exit(int status) {
   }
   shm::wake_all(&g->events);
   torch::on_process_exit();
-  ipc::task_destroy(self().task);
+  ipc::task_destroy(self().task, self().pid);
+  shm::Hold h(g->lock);
   self().task_gone = true;
 }
 
@@ -518,7 +542,7 @@ void shed_under_pressure() {
 // then tells the guest, which reaps them) and ends their tasks. Returns whether this
 // process has children that run.
 bool poll_children() {
-  struct Child { int slot; pid_t host; };
+  struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
   int n = 0;
   {
@@ -526,7 +550,7 @@ bool poll_children() {
     for (int k = 0; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
       if (!p.used || p.exited || p.ppid != self().pid || p.host_pid <= 0) continue;
-      kids[n++] = {k, p.host_pid};
+      kids[n++] = {k, p.host_pid, p.pid};
     }
   }
   bool running = false;
@@ -541,16 +565,16 @@ bool poll_children() {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
-      if (!p.used || p.exited || p.host_pid != kids[i].host) continue;  // said so itself meanwhile
+      if (!p.used || p.exited || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
       // It ended without saying so: by a signal of the host's (the guest's own faults and
       // exits are reported by the process itself).
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
-      if (!p.task_gone) { task = p.task; p.task_gone = true; }
+      task = take_task(p);
     }
-    if (task >= 0) ipc::task_destroy(task);
+    if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
@@ -750,12 +774,24 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
+  auto finish = [&](trap::Sys result) {
+    for (char** s = argv; *s; ++s) free(*s);
+    for (char** s = envp; *s; ++s) free(*s);
+    free(argv);
+    free(envp);
+    return result;
+  };
   pid_t host = setexec ? 0 : fork_guest();
-  if (host < 0) return trap::Sys::fail(d::err(errno));
+  if (host < 0) {
+    int e = errno;
+    discard_child(pslot, slot, pid, 0);
+    return finish(trap::Sys::fail(d::err(e)));
+  }
   if (host > 0) {
     {
       shm::Hold h(g->lock);
-      g->procs[pslot].host_pid = host;
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid) p.host_pid = host;
     }
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -765,28 +801,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           ::kill(host, SIGKILL);
           int st = 0;
           while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
-          {
-            shm::Hold h(g->lock);
-            g->procs[pslot].exited = true;
-            g->procs[pslot].used = false;
-            g->procs[pslot].task_gone = true;
-          }
-          ipc::task_destroy(slot);
-          for (char** s = argv; *s; ++s) free(*s);
-          for (char** s = envp; *s; ++s) free(*s);
-          free(argv);
-          free(envp);
-          return pr;
+          discard_child(pslot, slot, pid, host);
+          return finish(pr);
         }
       }
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
-    for (char** s = argv; *s; ++s) free(*s);
-    for (char** s = envp; *s; ++s) free(*s);
-    free(argv);
-    free(envp);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    return trap::Sys::ok();
+    return finish(trap::Sys::ok());
   }
 
   // Child (or exec in place).
@@ -891,13 +913,13 @@ trap::Sys fork() {
   pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
-    shm::Hold h(g->lock);
-    g->procs[pslot].used = false;
+    discard_child(pslot, slot, pid, 0);
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
     shm::Hold h(g->lock);
-    g->procs[pslot].host_pid = host;
+    Proc& p = g->procs[pslot];
+    if (p.used && p.pid == pid) p.host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
@@ -1177,12 +1199,11 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       if (WIFEXITED(st) || WIFSIGNALED(st)) {
         p->exited = true;
         p->used = false;
-        if (!p->task_gone) reap_task = p->task;  // (its slot may be another process's by now)
-        p->task_gone = true;
+        reap_task = take_task(*p);
       }
     }
   }
-  if (reap_task >= 0) ipc::task_destroy(reap_task);  // when the child could not (killed)
+  if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
   if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   int dst = wait_status_to_darwin(st);
   if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);

@@ -1624,10 +1624,10 @@ void become_task(int t) {
   g_timers_all = false;
 }
 
-void task_destroy(int t) {
+void task_destroy(int t, int32_t pid) {
   IpcHold h;
   Task& tk = g->tasks[t];
-  if (!tk.used) return;
+  if (!tk.used || tk.pid != pid) return;
   Entry* tbl = names(t);
   uint32_t hi = tk.name_hi;
   if (hi > kMaxNames) hi = kMaxNames;

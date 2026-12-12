@@ -185,6 +185,21 @@ int main() {
   Received phys = roundtrip(port, 0, 64);  // MACH_MSG_PHYSICAL_COPY
   check(phys.deallocate == 0, "physical copy: receiver keeps it");
 
+  // A watcher wins the race with failed-spawn cleanup. The parent then
+  // attempts to tear down the same slot after another child has taken it.
+  int first = ipc::task_create_for_spawn(101, ipc::current_task());
+  check(first >= 0, "allocate first task");
+  if (first >= 0) {
+    ipc::task_destroy(first, 101);
+    int next = ipc::task_create_for_spawn(102, ipc::current_task());
+    check(next == first, "reuse task slot");
+    ipc::task_destroy(first, 101);
+    check(ipc::pid_of_task(next) == 102 && ipc::task_port_name(next, 102) != 0,
+          "late cleanup preserves the new task and its port");
+    if (next >= 0) ipc::task_destroy(next, 102);
+    check(ipc::pid_of_task(next) == -1, "current owner can retire task");
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;
