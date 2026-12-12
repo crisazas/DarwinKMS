@@ -659,7 +659,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup) {
     if (spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
-    if (spawn_pgroup > 0) {
+    if (setexec) {
+      // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
+      // Check before changing credentials, ports or files, and never enter the new image.
+      if (proc::setpgid(0, spawn_pgroup).err) trap::guest_crashed(SIGKILL);
+    } else if (spawn_pgroup > 0) {
       shm::Hold h(g->lock);
       int32_t self_sid = self().sid ? self().sid : kProcessGroup;
       bool found = false;
@@ -867,7 +871,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) close(fd);
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
-  else if (want_setpgroup) (void)proc::setpgid(0, spawn_pgroup);  // POSIX_SPAWN_SETPGROUP
+  else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
   if (flags & 0x04) {  // POSIX_SPAWN_SETSIGDEF: reset forwarded signals to SIG_DFL
     for (int dsig : {13 /*SIGPIPE*/, 18 /*SIGTSTP*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/}) {
       if (sigdefault & (1u << (dsig - 1))) signal(darwin_signal_to_linux(dsig), SIG_DFL);
@@ -1103,6 +1107,8 @@ trap::Sys setpgid(int32_t gpid, int32_t gpgid) {
     shm::Hold h(g->lock);
     Proc* target = by_pid(target_gpid);
     if (!target || target->exited) return trap::Sys::fail(d::ESRCH_);
+    // The first guest process can lead a session without leading its host's.
+    if (target->sid == target->pid) return trap::Sys::fail(d::EPERM_);
     target_hpid = target->host_pid;
     if (target_gpgid == target_gpid) {
       target_hpgid = target->host_pid;
