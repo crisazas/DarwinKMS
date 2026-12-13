@@ -3,6 +3,7 @@
 package dev.darwinkms.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
@@ -41,6 +42,7 @@ public final class SettingsActivity extends Activity {
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
+    private AlertDialog crashes;
 
     @Override protected void onStart() {
         super.onStart();
@@ -49,6 +51,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStop() {
         diagnostics.pause();
+        if (crashes != null) crashes.dismiss();
         super.onStop();
     }
     private boolean checking, collecting;
@@ -173,6 +176,8 @@ public final class SettingsActivity extends Activity {
                     v -> InstallActivity.pick(this));
             row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                     v -> { Installer.recover(this); InstallHistory.show(this); });
+            row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
+                    v -> NetworkCheck.show(this, current));
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -241,6 +246,8 @@ public final class SettingsActivity extends Activity {
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
+        if (Device.current(this).ios())
+            row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
@@ -405,6 +412,38 @@ public final class SettingsActivity extends Activity {
             }
             if (newer != null) UpdateCheck.offer(this, newer, false);
         });
+    }
+
+    /** Read only when opened. No archive, saved history or share intent. */
+    private void showCrashes() {
+        Device device = Device.current(this);
+        if (!device.ios() || crashes != null) return;
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.crashes_title)
+                .setMessage(R.string.crashes_reading).setPositiveButton(android.R.string.ok, null).show();
+        crashes = dialog;
+        dialog.setOnDismissListener(d -> crashes = null);
+        new Thread(() -> {
+            java.util.List<AppCrashes.Entry> entries;
+            try {
+                entries = AppCrashes.read(new java.io.File(device.home(this), "ikernel.log"));
+            } catch (IOException | SecurityException | UnsupportedOperationException e) {
+                entries = null;
+            }
+            final java.util.List<AppCrashes.Entry> found = entries;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                if (device != Device.current(this)) { dialog.dismiss(); return; }
+                if (found == null) { dialog.setMessage(getString(R.string.crashes_failed)); return; }
+                StringBuilder message = new StringBuilder(getString(R.string.crashes_scope,
+                        AppCrashes.GROUPS, AppCrashes.LIMIT / 1024));
+                if (found.isEmpty()) message.append("\n\n").append(getString(R.string.crashes_empty));
+                for (AppCrashes.Entry e : found) {
+                    message.append("\n\n").append(getString(e.extension ? R.string.crashes_extension
+                            : R.string.crashes_app, e.process, e.signal, e.count));
+                }
+                dialog.setMessage(message);
+            });
+        }, "app-crashes").start();
     }
 
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */

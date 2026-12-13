@@ -34,6 +34,7 @@ final class GuestFiles {
         if (device == Device.MAC) {
             daemonJobs(c, root);
             timeZone(root);
+            registry(c, root);
             return;
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS

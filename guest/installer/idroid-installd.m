@@ -35,6 +35,7 @@
 #include "adhoc_sign.h"
 #import "install_transaction.h"
 #import "install_registration.h"
+#import "network_check.h"
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -392,6 +393,7 @@ static void scan(void) {
 
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+  if (command == 'D') { checkNetwork(); return; }
   if (command == 'C' || command == 'N') {
     // SpringBoard presents these in the current interface orientation, without touching the app.
     static dispatch_once_t once;

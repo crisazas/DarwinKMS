@@ -3302,6 +3302,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         inband_out = static_cast<uint32_t>(inband.size() - 8);
         obytes.assign(inband.begin() + 8, inband.end());
+      } else if (cls == "AppleKeyStore" && selector == 17) {
+        // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
+        // MobileKeyBag reads the integer "sls" as the device lock state. On a device
+        // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
+        constexpr uint8_t state[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
+        if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = sizeof state;
+        memcpy(obytes.data(), state, sizeof state);
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

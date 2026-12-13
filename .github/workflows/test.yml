@@ -89,6 +89,9 @@ jobs:
             app/src/dev/darwinkms/panel/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes dev.darwinkms.panel.TorchLinkTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/darwinkms/panel/IpaSpace.java tests/host/IpaSpaceTest.java
+          java -cp build/host/java-classes dev.darwinkms.panel.IpaSpaceTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/darwinkms/panel/InstallJobs.java tests/host/InstallJobsTest.java
           java -cp build/host/java-classes dev.darwinkms.panel.InstallJobsTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
@@ -143,8 +146,9 @@ jobs:
       - name: go vet and test
         working-directory: tools/fwprep
         run: |
-          go vet ./...
-          go test ./...
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
+          ./with-apfs.sh test -run '^TestReader' github.com/blacktop/go-apfs
 
   local:
     needs: build
