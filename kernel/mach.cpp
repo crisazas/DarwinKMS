@@ -209,6 +209,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M__kernelrpc_mach_vm_purgable_control_trap:
       if (a[3]) put<int32_t>(a[3], 0);
       return KERN_SUCCESS;
+    case M_mach_vm_reclaim_update_kernel_accounting_trap: {
+      // (target_task, uint64_t* bytes_reclaimed_out)
+      uint64_t data = 0;
+      if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != mig::Kobj::kTask ||
+          static_cast<int>(data) != ipc::current_task())
+        return 16;  // KERN_INVALID_TASK
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_update_accounting(&bytes);
+      if (!kr && a[1] && !copy_out(a[1], &bytes, sizeof bytes)) return 1;  // KERN_INVALID_ADDRESS
+      return static_cast<uint64_t>(kr);
+    }
 
     case M_mach_msg2_trap: return mach_msg2(c, a);
     case M_mach_msg_trap: case M_mach_msg_overwrite_trap: {

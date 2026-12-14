@@ -599,7 +599,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     return -1;
   };
   if ((kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user &&
-       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse) ||
+       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse &&
+       rq.id != gen::MIG_mach_vm_deferred_reclamation_buffer_query) ||
       (kind == Kobj::kProcessorSet && rq.id != gen::MIG_processor_set_statistics)) {
     n = r.simple(MIG_BAD_ID);
     return 0;
@@ -976,6 +977,71 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // fixed mappings into them succeed as long as they are free.
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_allocate: {
+      // (target_task, out address, out sampling_period, len, max_len)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t out[2] = {};
+      int kr = vm::reclaim_allocate(arg<uint32_t>(rq, 0), arg<uint32_t>(rq, 4), &out[0], &out[1]);
+      if (!kr) {
+        uint64_t raddr = 0, rsize = 0;
+        vm::reclaim_query(&raddr, &rsize);
+        ipc::set_reclaim_buffer(raddr, rsize);
+      }
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_flush: {
+      // (target_task, num_entries_to_reclaim, out bytes_reclaimed)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &bytes);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_resize: {
+      // (target_task, new_len, out bytes_reclaimed)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &bytes);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_query: {
+      // (target: task_read_t, out addr, out size)
+      int target_task = resolve_task();
+      if (target_task < 0) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      uint64_t out[2] = {};
+      if (!ipc::get_reclaim_buffer(target_task, &out[0], &out[1])) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      n = r.simple(KERN_SUCCESS, out, sizeof out);
+      return 0;
+    }
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);

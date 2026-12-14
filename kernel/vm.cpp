@@ -16,6 +16,7 @@
 
 #include <mutex>
 
+#include "commpage.h"
 #include "identity.h"
 #include "log.h"
 #include "memobj.h"
@@ -23,6 +24,15 @@
 
 namespace idroid::vm {
 namespace {
+
+struct ReclaimRing {
+  uint64_t addr = 0;
+  uint64_t size = 0;
+  uint32_t len = 0;
+  uint32_t max_len = 0;
+};
+ReclaimRing g_reclaim;
+std::atomic_flag g_reclaim_lock = ATOMIC_FLAG_INIT;
 
 constexpr uint64_t kMaxPages = (kGuestHiMax - kGuestLo) / kPage;
 uint64_t g_bits[kMaxPages / 64];  // 1 = used
@@ -192,6 +202,8 @@ void reset() {
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
+  g_reclaim = {};
+  g_reclaim_lock.clear();
   memobj::bump_maps_gen();
 }
 
@@ -218,6 +230,8 @@ void reset_keeping(const Range* kept, int nkept) {
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
+  g_reclaim = {};
+  g_reclaim_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
@@ -676,5 +690,172 @@ bool write_held(uint64_t addr) {
   // One taken while the range was held; a fault there long after it is another matter.
   return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
 }
+
+namespace {
+
+struct ReclaimGuard {
+  ReclaimGuard() { while (g_reclaim_lock.test_and_set(std::memory_order_acquire)) {} }
+  ~ReclaimGuard() { g_reclaim_lock.clear(std::memory_order_release); }
+};
+
+bool all_used(uint64_t addr, uint64_t len) {
+  if (!range_in_guest(addr, len) || !len) return false;
+  Guard g;
+  uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
+  for (uint64_t i = p; i < p + n; ++i) {
+    if (!(g_bits[i >> 6] & (1ull << (i & 63)))) return false;
+  }
+  return true;
+}
+
+// Shared ring layout from XNU osfmk/mach/vm_reclaim_private.h (LP64):
+//   offset 80: atomic uint64_t head
+//   offset 88: atomic uint64_t busy
+//   offset 96: atomic uint64_t tail
+//   offset 112: entries[] (16 bytes each: address, size, behavior, pad[3])
+constexpr uint64_t kReclaimMaxBufferSize = 128ull << 20;
+constexpr uint64_t kReclaimHeaderSize = 112;
+constexpr uint64_t kReclaimEntrySize = 16;
+constexpr uint64_t kReclaimHeadOff = 80;
+constexpr uint64_t kReclaimBusyOff = 88;
+constexpr uint64_t kReclaimTailOff = 96;
+constexpr uint8_t kReclaimActionFree = 1;
+constexpr uint8_t kReclaimActionDeallocate = 2;
+constexpr int kReclaimResourceShortage = static_cast<int>((0x8u << 26) | (1u << 14) | 6u);
+
+struct ReclaimEntry {
+  uint64_t address;
+  uint32_t size;
+  uint8_t behavior;
+  uint8_t pad[3];
+};
+static_assert(sizeof(ReclaimEntry) == kReclaimEntrySize);
+
+int reclaim_flush_locked(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
+  *bytes_reclaimed_out = 0;
+  if (!g_reclaim.addr || !g_reclaim.len) return 4;  // KERN_INVALID_ARGUMENT
+  if (!all_used(g_reclaim.addr, g_reclaim.size)) return 1;  // KERN_INVALID_ADDRESS
+  auto* base = reinterpret_cast<uint8_t*>(g_reclaim.addr);
+  auto* head_p = reinterpret_cast<std::atomic<uint64_t>*>(base + kReclaimHeadOff);
+  auto* busy_p = reinterpret_cast<std::atomic<uint64_t>*>(base + kReclaimBusyOff);
+  auto* tail_p = reinterpret_cast<std::atomic<uint64_t>*>(base + kReclaimTailOff);
+  auto* entries = reinterpret_cast<ReclaimEntry*>(base + kReclaimHeaderSize);
+
+  uint64_t total_bytes = 0;
+  uint32_t done = 0;
+  int retries = 0;
+  while (done < max_entries) {
+    uint64_t head = head_p->load(std::memory_order_relaxed);
+    uint64_t tail = tail_p->load(std::memory_order_acquire);
+    if (head >= tail) break;
+    if (tail - head > g_reclaim.len) return 4;  // corrupted ring indices
+    uint64_t want = tail - head;
+    if (want > max_entries - done) want = max_entries - done;
+    if (want > 64) want = 64;
+    uint64_t target = head + want;
+
+    // Dekker handshake with userspace mach_vm_reclaim_try_cancel / try_enter.
+    busy_p->store(target, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    uint64_t tail2 = tail_p->load(std::memory_order_relaxed);
+    if (tail2 < target) {
+      if (tail2 <= head) {
+        busy_p->store(head, std::memory_order_release);
+        if (++retries >= 4) break;
+        continue;
+      }
+      target = tail2;
+      busy_p->store(target, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    retries = 0;
+
+    for (uint64_t id = head; id < target; ++id) {
+      ReclaimEntry& slot = entries[id % g_reclaim.len];
+      uint64_t addr = slot.address;
+      uint32_t sz = slot.size;
+      uint8_t act = slot.behavior;
+      slot = {};
+      if (!addr || !sz) continue;
+      if (!range_in_guest(addr, sz)) continue;
+      // Never reclaim the ring buffer itself or the commpage/nesting region.
+      if (addr < g_reclaim.addr + g_reclaim.size && addr + sz > g_reclaim.addr) continue;
+      if (addr < kNestingEnd && addr + sz > kNestingStart) continue;
+      if (act == kReclaimActionFree) {
+        uint64_t lo = round_up(addr), hi = round_down(addr + sz);
+        if (hi > lo && !overlaps_ro_cache(lo, hi - lo) &&
+            madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED) == 0) {
+          total_bytes += hi - lo;
+        }
+      } else if (act == kReclaimActionDeallocate) {
+        uint64_t lo = round_down(addr), hi = round_up(addr + sz);
+        if (hi > lo && !overlaps_ro_cache(lo, hi - lo) && deallocate(addr, sz) == 0) {
+          total_bytes += hi - lo;
+        }
+      }
+    }
+    head_p->store(target, std::memory_order_release);
+    done += static_cast<uint32_t>(target - head);
+  }
+  *bytes_reclaimed_out = total_bytes;
+  return 0;
+}
+
+}  // namespace
+
+int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
+                     uint64_t* sampling_period_out) {
+  if (!len || !max_len || max_len < len) return 4;  // KERN_INVALID_ARGUMENT
+  constexpr uint64_t kMaxCap = (kReclaimMaxBufferSize - kReclaimHeaderSize) / kReclaimEntrySize;
+  if (max_len > kMaxCap) return 3;  // KERN_NO_SPACE
+  uint64_t bytes = round_up(kReclaimHeaderSize + static_cast<uint64_t>(max_len) * kReclaimEntrySize);
+  if (!bytes || bytes > kReclaimMaxBufferSize) return 3;  // KERN_NO_SPACE
+  ReclaimGuard g;
+  if (g_reclaim.addr) return kReclaimResourceShortage;
+  uint64_t addr = 0;
+  int kr = map_anon(&addr, bytes, 0, 1 /*VM_FLAGS_ANYWHERE*/, PROT_READ | PROT_WRITE);
+  if (kr) return kr;
+  g_reclaim = {addr, bytes, len, max_len};
+  *addr_out = addr;
+  *sampling_period_out = 10ull * commpage::kFrequency;
+  return 0;
+}
+
+int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out) {
+  ReclaimGuard g;
+  return reclaim_flush_locked(max_entries, bytes_reclaimed_out);
+}
+
+int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out) {
+  *bytes_reclaimed_out = 0;
+  if (!new_len) return 4;  // KERN_INVALID_ARGUMENT
+  ReclaimGuard g;
+  if (!g_reclaim.addr) return 16;  // KERN_INVALID_TASK
+  if (new_len > g_reclaim.max_len) return 3;  // KERN_NO_SPACE
+  uint64_t new_size = round_up(kReclaimHeaderSize + static_cast<uint64_t>(new_len) * kReclaimEntrySize);
+  if (!new_size || new_size > g_reclaim.size) return 3;  // KERN_NO_SPACE
+  int kr = reclaim_flush_locked(UINT32_MAX, bytes_reclaimed_out);
+  if (kr) return kr;
+  g_reclaim.len = new_len;
+  return 0;
+}
+
+int reclaim_query(uint64_t* addr_out, uint64_t* size_out) {
+  ReclaimGuard g;
+  *addr_out = g_reclaim.addr;
+  *size_out = g_reclaim.size;
+  return 0;
+}
+
+// Accounting updates currently report 0 reclaimed bytes; actual reclamation is driven
+// synchronously by explicit flush and resize calls.
+int reclaim_update_accounting(uint64_t* bytes_reclaimed_out) {
+  ReclaimGuard g;
+  if (!g_reclaim.addr) return 56;  // KERN_NOT_FOUND
+  *bytes_reclaimed_out = 0;
+  return 0;
+}
+
+void reset_reclaim_lock_after_fork() { g_reclaim_lock.clear(); }
 
 }  // namespace idroid::vm

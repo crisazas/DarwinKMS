@@ -33,13 +33,16 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
-int task_create_for_spawn(int32_t pid, int parent_task);
+int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
 // A late reaper must not destroy another process that reused the slot.
 void task_destroy(int task, int32_t pid);
 // A send right to task t's task port, inserted into this task's space; with a pid, only
 // while task t is that process's (0 when it is not).
 uint32_t task_port_name(int task, int32_t pid = -1);
+// Published deferred reclamation ring range per task (for mach_vm_deferred_reclamation_buffer_query).
+void set_reclaim_buffer(uint64_t addr, uint64_t size);
+bool get_reclaim_buffer(int task, uint64_t* addr, uint64_t* size);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);

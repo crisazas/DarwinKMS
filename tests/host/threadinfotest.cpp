@@ -54,6 +54,10 @@ int protect(uint64_t, uint64_t, int) { return 0; }
 int deallocate(uint64_t, uint64_t) { return 0; }
 bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
+int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_flush(uint32_t, uint64_t*) { return 4; }
+int reclaim_resize(uint32_t, uint64_t*) { return 4; }
+int reclaim_query(uint64_t*, uint64_t*) { return 4; }
 }  // namespace vm
 
 namespace ipc {
@@ -79,6 +83,8 @@ mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
+void set_reclaim_buffer(uint64_t, uint64_t) {}
+bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
 
 namespace proc {

@@ -175,6 +175,8 @@ struct Task {
   bool fileports_pending;       // another task released a fileport we hold
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
+  uint64_t reclaim_addr;        // guest VA of deferred reclamation ring (0 if none)
+  uint64_t reclaim_size;        // mapped byte size of deferred reclamation ring
   bool ever_used;               // slot has been allocated at least once
 };
 
@@ -1689,7 +1691,7 @@ void notify_fileport_drop(int task) {
   wake_watch(t);
 }
 
-int task_create_for_spawn(int32_t pid, int parent) {
+int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
   IpcHold h;
   int t = new_task(pid);
   if (t < 0) return -1;
@@ -1707,6 +1709,10 @@ int task_create_for_spawn(int32_t pid, int parent) {
       g->tasks[t].special[i] = id;
       g->ports[id].srights++;
     }
+  }
+  if (inherit_vm) {
+    g->tasks[t].reclaim_addr = g->tasks[parent].reclaim_addr;
+    g->tasks[t].reclaim_size = g->tasks[parent].reclaim_size;
   }
   return t;
 }
@@ -1776,9 +1782,32 @@ void task_destroy(int t, int32_t pid) {
     kill_port(id);
   }
   tk.owned = 0;
+  tk.reclaim_addr = 0;
+  tk.reclaim_size = 0;
   kill_port(tk.task_port);
   tk.used = false;
   memobj::task_gone(t);
+}
+
+void set_reclaim_buffer(uint64_t addr, uint64_t size) {
+  if (!g || g_task < 0 || g_task >= kMaxTasks) return;
+  IpcHold h;
+  Task& tk = g->tasks[g_task];
+  if (!tk.used) return;
+  tk.reclaim_addr = addr;
+  tk.reclaim_size = size;
+}
+
+bool get_reclaim_buffer(int t, uint64_t* addr, uint64_t* size) {
+  *addr = 0;
+  *size = 0;
+  if (!g || t < 0 || t >= kMaxTasks) return false;
+  IpcHold h;
+  const Task& tk = g->tasks[t];
+  if (!tk.used) return false;
+  *addr = tk.reclaim_addr;
+  *size = tk.reclaim_size;
+  return true;
 }
 
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) {
