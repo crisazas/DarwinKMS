@@ -128,7 +128,7 @@
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
-    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Tap the floating <b>⌨</b> button in the bottom-right corner to open the Android keyboard and Mac modifier bar.\n• The screen acts as a relative trackpad: move one finger to steer the pointer, tap to click, hold still for half a second then slide to drag a window by its title bar, and use two fingers to right-click or scroll.\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
+    <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Touch works directly on the screen by default. Pull down (or tap) the small notch tab at the top-center to open the Mac bar and switch live between native touch and <b>Trackpad</b> mode (one finger moves the pointer, tap to click, hold half a second then slide to drag, two fingers to right-click or scroll).\n• Open the Android keyboard and Mac modifier keys from the top bar or the floating <b>⌨</b> button in the bottom-right corner (which can be hidden in Settings).\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
 
@@ -218,6 +218,9 @@
     <string name="settings_mac_touchscreen">Native touchscreen</string>
     <string name="settings_mac_trackpad">Trackpad</string>
     <string name="settings_mac_touch_external">When macOS is shown on an external screen, this device acts as a trackpad.</string>
+    <string name="settings_mac_keyboard_button">Floating keyboard button</string>
+    <string name="settings_mac_keyboard_button_detail">Show the ⌨ button in the bottom-right corner. You can still open the keyboard from the top bar.</string>
+    <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>

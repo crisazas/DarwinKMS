@@ -61,10 +61,15 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail, desktopDetail;
+    private TextView updateDetail, logsDetail, desktopDetail, macTouchDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
     private DisplayManager displayManager;
+    private android.content.SharedPreferences panelPrefs;
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
+            (prefs, key) -> {
+                if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+            };
     private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
         @Override public void onDisplayRemoved(int displayId) { refreshDesktopIfVisible(); }
@@ -83,6 +88,14 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void refreshMacTouchIfVisible() {
+        if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
+        if (page == Page.MAIN && macTouchDetail != null) {
+            boolean trackpad = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.MAC_TRACKPAD, false);
+            macTouchDetail.setText(trackpad ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
+        }
+    }
+
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
@@ -91,14 +104,19 @@ public final class SettingsActivity extends Activity {
             if (displayManager != null) {
                 displayManager.registerDisplayListener(desktopDisplayListener, new Handler(Looper.getMainLooper()));
             }
+            if (panelPrefs == null) panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefListener);
+            refreshMacTouchIfVisible();
         }
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (resumedOnce && Device.current(this) == Device.MAC) {
-            if (page == Page.MAIN && desktopDetail != null) desktopDetail.setText(desktopSummary());
-            else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+            if (page == Page.MAIN) {
+                if (desktopDetail != null) desktopDetail.setText(desktopSummary());
+                refreshMacTouchIfVisible();
+            } else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
         }
         resumedOnce = true;
     }
@@ -106,6 +124,7 @@ public final class SettingsActivity extends Activity {
     @Override protected void onStop() {
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
+        if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
         if (crashes != null) crashes.dismiss();
         super.onStop();
     }
@@ -205,7 +224,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = desktopDetail = null;
+        updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -310,15 +329,23 @@ public final class SettingsActivity extends Activity {
         g.addView(brightness, bar);
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            int selected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
             String label = getString(R.string.settings_mac_touch);
             String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
             LinearLayout input = group(null);
-            row(input, label, modes[selected], v -> ui.choose(label, modes, selected, which -> {
-                if (which == selected) return;
-                prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, which == 1).apply();
-                render();
-            }));
+            macTouchDetail = row(input, label,
+                    modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
+                        int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
+                        ui.choose(label, modes, currentSelected, which -> {
+                            boolean wantTrackpad = which == 1;
+                            if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
+                            prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
+                            render();
+                        });
+                    });
+            boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
+            ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
+                    getString(R.string.settings_mac_keyboard_button_detail), kbButton,
+                    (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_KEYBOARD_BUTTON, checked).apply());
             ui.footer(input, getString(R.string.settings_mac_touch_external));
         }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);

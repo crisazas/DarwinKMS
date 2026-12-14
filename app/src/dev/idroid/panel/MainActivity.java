@@ -110,14 +110,16 @@ public final class MainActivity extends Activity {
     }
 
     private void rebuildMacControls() {
-        boolean wasOpen = macControls.isKeyboardOpen();
-        if (wasOpen) macControls.setKeyboardOpen(false);
+        boolean wasKeyboard = macControls.isKeyboardOpen();
+        boolean wasBar = macControls.isBarOpen();
+        if (wasBar) macControls.closeBar();
         macControls.releaseAllKeys();
         macRoot.removeView(macControls);
         macControls = new MacControls(this, () -> link);
         if (macExternal != null) macControls.setOnExternalToggle(macExternal::toggle);
         macRoot.addView(macControls);
-        if (wasOpen) macControls.setKeyboardOpen(true);
+        if (wasKeyboard) macControls.setKeyboardOpen(true);
+        else if (wasBar) macControls.setBarOpen(true);
         if (macExternal != null) macExternal.refreshState();
     }
 
@@ -240,8 +242,8 @@ public final class MainActivity extends Activity {
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
-        if (macControls != null && macControls.isKeyboardOpen()) {
-            macControls.setKeyboardOpen(false);
+        if (macControls != null && macControls.isBarOpen()) {
+            macControls.closeBar();
             return;
         }
         if (mac || !panel.showsIos()) {
