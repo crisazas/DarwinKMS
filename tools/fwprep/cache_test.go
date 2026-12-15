@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -499,6 +500,44 @@ func TestApplyCodePatches(t *testing.T) {
 	}
 }
 
+// The list is an iPad's too, and fails on code it was not made for, so a patch known for the
+// iPhone's cache alone is left out of every other, and where the cache cannot be told.
+func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
+	old, active := codePatches, activePatches
+	defer func() { codePatches, activePatches = old, active }()
+	codePatches = []codePatch{{addr: 0x1000}, {addr: 0x2000, phone: true}}
+	header := func(id string) []byte {
+		uuid, err := hex.DecodeString(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], uuid)
+		return b
+	}
+	for _, c := range []struct {
+		name string
+		main []byte // nil: no main file
+		want int
+	}{
+		{"iPhone", header(phoneCacheUUID), 2},
+		{"another", header(strings.Repeat("ab", 16)), 1},
+		{"truncated", header(phoneCacheUUID)[:0x60], 1},
+		{"missing", nil, 1},
+	} {
+		dir := t.TempDir()
+		if c.main != nil {
+			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), c.main, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		selectCodePatches(dir)
+		if len(activePatches) != c.want || activePatches[0].addr != 0x1000 {
+			t.Errorf("%s: patches %v, want %d", c.name, activePatches, c.want)
+		}
+	}
+}
+
 func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	old := activePatches
 	defer func() {
@@ -569,6 +608,30 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, appsRestoreFile)); err == nil {
 		t.Fatal("saveAppsRestore wrote apps restore file for non-GPU-restorable macOS cache")
+	}
+}
+
+func TestChronoIconPatchesOnlyOnPhone(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	dir := t.TempDir()
+	for _, uuid := range []string{phoneCacheUUID, padCacheUUID} {
+		header := make([]byte, 0x68)
+		id, err := hex.DecodeString(uuid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(header[0x58:], id)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), header, 0644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738} {
+			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
+			if found != (uuid == phoneCacheUUID) {
+				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
+			}
+		}
 	}
 }
 

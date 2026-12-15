@@ -61,6 +61,16 @@ public final class MainActivity extends Activity {
     private final ReturnKey returnKey = new ReturnKey();
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
+    private static java.lang.ref.WeakReference<MainActivity> visible;
+
+    /** Closes this task when Settings shuts down all instances. */
+    static void closeTask() {
+        MainActivity a = visible == null ? null : visible.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (!a.isFinishing() && !a.isDestroyed()) a.finishAndRemoveTask();
+        });
+    }
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
     private WatchCase watchCase;
@@ -137,6 +147,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        visible = new java.lang.ref.WeakReference<>(this);
         if (!Device.current(this).ios()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new android.content.Intent(this, SetupActivity.class));
@@ -335,10 +346,7 @@ public final class MainActivity extends Activity {
             }
             if (e.getAction() != KeyEvent.ACTION_UP || pressed != e.getKeyCode()) return false;
             cancel();
-            if (!e.isCanceled()) {
-                link.hidKey(PanelLink.PAGE_KEYBOARD, PanelLink.USAGE_RETURN, true);
-                link.hidKey(PanelLink.PAGE_KEYBOARD, PanelLink.USAGE_RETURN, false);
-            }
+            if (!e.isCanceled()) link.tapReturn();
             return true;
         }
     }
@@ -583,6 +591,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (link != null) link.refreshDisplayRotation();
         syncMacDisplay();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
@@ -717,7 +726,9 @@ public final class MainActivity extends Activity {
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : null);
         volume.start();
-        audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
+        // Android remembers each output's volume. On iOS, let volumePoll report
+        // the new level instead of copying the speaker level to a headset.
+        if (mac || watch) audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
@@ -783,7 +794,7 @@ public final class MainActivity extends Activity {
         }
     };
 
-    /** An output came or went: its step can be Android's own, so iOS's is applied again. */
+    /** Retain the existing route-change policy on macOS and watchOS. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { applyGuestVolume(); }
         @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { applyGuestVolume(); }
@@ -817,8 +828,7 @@ public final class MainActivity extends Activity {
         applyGuestVolume();
     }
 
-    /** iOS's volume on the media stream; applied again as the output changes (a route, a
-     *  device of its own volume), which Android does without telling this app. */
+    /** Apply a guest volume change to Android's current media stream. */
     private void applyGuestVolume() {
         float v = guestVolume;
         if (v < 0) return;
@@ -840,7 +850,7 @@ public final class MainActivity extends Activity {
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         panel.sampleFrames();
-        audio.unregisterAudioDeviceCallback(deviceCallback);
+        if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
@@ -855,6 +865,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (visible != null && visible.get() == this) visible = null;
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
