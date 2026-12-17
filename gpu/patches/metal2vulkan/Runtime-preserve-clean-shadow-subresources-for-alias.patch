@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:52:48 -0600
+Subject: [PATCH] Runtime: preserve clean shadow subresources for aliased heap
+ textures
+
+Core Animation allocates most of its mipmapped variable-blur scratch pyramids
+from aliasable MTLHeaps (Placement::linked() == true). Previously:
+1. TextureObject::shadow_trackable() excluded all linked heap textures, forcing
+   every pass in a 6-mip downsample chain to re-copy all mip levels (including
+   mip 0) on every pass.
+2. Building::aliases() called shadow_invalidate_all() on any write to any linked
+   placement, evicting clean shadow subresources for unrelated textures as well.
+
+Store each texture placement's hazard_id on alias::Placement and alias::Link,
+allow non-buffer heap textures in shadow_trackable(), and replace
+Building::aliases()'s blanket shadow_invalidate_all() with surgical
+per-hazard invalidation:
+- A write to a placement invalidates only its overlapping linked textures'
+  shadow_clean entries (plus its own hazard_id if not State::Fresh, when a move
+  from UNDEFINED or head-of-segment check may occur).
+- A first read of an unmoved placement invalidates its own hazard_id.
+
+Measured on Galaxy S25 (Adreno 830, GPU/system, 60s iOS 27.2.1 session with
+Home/Widgets/Control Center Liquid Glass blurs):
+- shadow copies/pass: 0.734 -> 0.294 (-60.0%)
+- shadow copy bandwidth/pass: 78.9 KiB -> 27.0 KiB (-65.8%; 3855.7 MiB -> 1255.9 MiB)
+- rt-home-moves/present: 30.4 -> 26.7 (-12.2%)
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/alias.rs   | 39 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/buffer.rs  |  2 +-
+ crates/metal2vulkan-runtime/src/command.rs | 36 +++++++++++++++++---
+ crates/metal2vulkan-runtime/src/texture.rs | 16 +++++----
+ 4 files changed, 80 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
+index ad86bc4d7d49837c337b2ea03169a5aeace403b5..bbc014968da71bbfb1338d885d9e94776dde7b1e 100644
+--- a/crates/metal2vulkan-runtime/src/alias.rs
++++ b/crates/metal2vulkan-runtime/src/alias.rs
+@@ -125,11 +125,12 @@ impl Moved {
+     }
+ }
+ 
+-/// A link to a placement whose bytes meet another's: the placement, held weakly, and its
+-/// staleness, which a write of the other sets.
++/// A link to a placement whose bytes meet another's: the placement, held weakly, its staleness,
++/// which a write of the other sets, and its texture `hazard_id` (`None` for a buffer).
+ struct Link {
+     place: Weak<Placement>,
+     stale: Arc<AtomicBool>,
++    hazard: Option<u32>,
+ }
+ 
+ /// A placement's links: to textures, which its writes make stale, and a texture's to buffers,
+@@ -205,6 +206,9 @@ pub(crate) struct Placement {
+     heap: Arc<HeapId>,
+     /// A texture's image; `None` for a buffer.
+     moved: Option<Moved>,
++    /// A texture's `hazard_id`, for invalidating cross-pass shadow state on aliased writes; `None`
++    /// for a buffer.
++    hazard: Option<u32>,
+     /// The placements of its heap whose bytes meet its, a buffer's textures alone, changed under
+     /// its heap's lock.
+     links: Mutex<Links>,
+@@ -232,10 +236,12 @@ impl Placement {
+         start: u64,
+         end: u64,
+         moved: Option<Moved>,
++        hazard: Option<u32>,
+     ) -> Arc<Placement> {
+         let place = Arc::new(Placement {
+             heap: Arc::clone(heap),
+             moved,
++            hazard,
+             links: Mutex::new(Links::default()),
+             linked: AtomicBool::new(false),
+             stale: Arc::new(AtomicBool::new(false)),
+@@ -261,6 +267,7 @@ impl Placement {
+             let link = Link {
+                 place: Arc::downgrade(&place),
+                 stale: Arc::clone(&place.stale),
++                hazard: place.hazard,
+             };
+             theirs.push(link, texture);
+             if !other.linked.swap(true, Relaxed) {
+@@ -269,6 +276,7 @@ impl Placement {
+             let link = Link {
+                 place: Arc::downgrade(other),
+                 stale: Arc::clone(&other.stale),
++                hazard: other.hazard,
+             };
+             links.push(link, other.moved.is_some());
+         }
+@@ -301,6 +309,21 @@ impl Placement {
+         self.linked.load(Relaxed)
+     }
+ 
++    /// Its texture `hazard_id`, or `None` for a buffer placement.
++    pub(crate) fn hazard(&self) -> Option<u32> {
++        self.hazard
++    }
++
++    /// Invokes `f` for each live overlapping texture placement's `hazard_id`.
++    pub(crate) fn for_each_linked_texture_hazard(&self, mut f: impl FnMut(u32)) {
++        let links = lock(&self.links);
++        for link in &links.textures {
++            if let Some(hazard) = link.hazard {
++                f(hazard);
++            }
++        }
++    }
++
+     /// A texture that is stale, as the submit thread has staged the segments: its next write
+     /// moves it, whether or not a link is left.
+     fn owes_move(&self) -> bool {
+@@ -433,6 +456,18 @@ impl Marks {
+             .map_or(State::Untouched, |mark| mark.state)
+     }
+ 
++    /// Whether `place` was already written in this command buffer with no overlapping link written
++    /// since (`State::Fresh`), so another write to `place` needs no move from undefined.
++    pub(crate) fn is_fresh(&self, place: &Placement) -> bool {
++        self.state(place) == State::Fresh
++    }
++
++    /// Whether a read of `place` adds a head-of-segment check (an unmoved texture's first use in
++    /// the command buffer, which may move it from undefined).
++    pub(crate) fn checks_read(&self, place: &Placement) -> bool {
++        self.checks(place, false)
++    }
++
+     /// Whether a use of texture `place`, a write where `writes`, adds a check at the head of its
+     /// segment: a write of one that nothing in the command buffer wrote, nor any of its links; or
+     /// a read of one unmoved as it is encoded that no command of the command buffer used before.
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index bbf9eca4a6e059cbdd81c597e5698acf2315e748..217cf0a4f8c4fd39a77fdf9a98ac490f68dd49c6 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -515,7 +515,7 @@ impl BufferInner {
+         let gauge = block.memory.class.buffer_gauge();
+         core.counters.rise_by(gauge, length);
+         let place = (heap.as_ref())
+-            .map(|heap| Placement::new(heap, offset, offset.saturating_add(length), None));
++            .map(|heap| Placement::new(heap, offset, offset.saturating_add(length), None, None));
+         Arc::new(BufferInner {
+             core: Arc::clone(core),
+             id: core.ids.take(),
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..d163fe75a9c20f29e6bf9db80f0680c9a3ede728 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -387,8 +387,8 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
+-    /// Subresources of non-aliased, non-buffer textures whose shadow image is known to match the
+-    /// attachment image at this point in the command buffer, keyed by `hazard_id`.
++    /// Subresources of non-buffer textures whose shadow image is known to match the attachment
++    /// image at this point in the command buffer, keyed by `hazard_id`.
+     shadow_clean: Vec<(u32, Vec<crate::shadow::Area>)>,
+ }
+ 
+@@ -1919,8 +1919,36 @@ impl Building {
+         uses: &[(&Arc<Placement>, Access)],
+         rendering: bool,
+     ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
+-        if uses.iter().any(|(_, access)| access.writes()) {
+-            self.shadow_invalidate_all();
++        if !self.shadow_clean.is_empty() {
++            let shadow_clean = &mut self.shadow_clean;
++            let marks = self.marks.as_deref();
++            let invalidate = |list: &mut Vec<(u32, Vec<crate::shadow::Area>)>, hazard: u32| {
++                if let Some(pos) = list.iter().position(|(id, _)| *id == hazard) {
++                    list.swap_remove(pos);
++                }
++            };
++            for &(place, access) in uses {
++                if access.writes() {
++                    // Writing a heap placement invalidates overlapping linked textures' shadows,
++                    // without disturbing unrelated textures or an already-Fresh placement's own
++                    // untouched mip levels. A non-Fresh write may move `place` from UNDEFINED,
++                    // which also invalidates `place` itself.
++                    place.for_each_linked_texture_hazard(|hazard| invalidate(shadow_clean, hazard));
++                    if !marks.is_some_and(|m| m.is_fresh(place)) {
++                        if let Some(hazard) = place.hazard() {
++                            invalidate(shadow_clean, hazard);
++                        }
++                    }
++                } else if let Some(hazard) = place.hazard() {
++                    let checks_read = match marks {
++                        Some(m) => m.checks_read(place),
++                        None => place.unmoved(),
++                    };
++                    if checks_read {
++                        invalidate(shadow_clean, hazard);
++                    }
++                }
++            }
+         }
+         if !rendering && !self.last().signals.is_empty() {
+             self.split()?;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..eb1df13ebfc6327183d78cd771fc5af03037b3c8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2546,6 +2546,11 @@ impl Device {
+         // use in the command stream moves it from undefined, after every command before it, and
+         // no upload does.
+         // A second plane lies past it in the range, and moves with it, to its own home layout.
++        let id = core.ids.take();
++        let hazard = match &named {
++            Some(named) if named.form == Form::InPlace => named.buffer.id(),
++            _ => id,
++        };
+         let place = (heap_id.as_ref().zip(heap_at)).map(|(heap, at)| {
+             let moved = Moved {
+                 own: Homed {
+@@ -2560,7 +2565,7 @@ impl Device {
+                 }),
+             };
+             let end = planed_end.unwrap_or(bytes).max(bytes);
+-            Placement::new(heap, at, at.saturating_add(end), Some(moved))
++            Placement::new(heap, at, at.saturating_add(end), Some(moved), Some(hazard))
+         });
+         let unmoved = place.as_ref().is_some_and(|place| place.unmoved());
+         if let Some(plane) = plane.as_ref().filter(|_| unmoved) {
+@@ -2727,7 +2732,7 @@ impl Device {
+             unit: plan.unit,
+             index,
+             word,
+-            id: core.ids.take(),
++            id,
+             heap: heap_id,
+             place,
+             named,
+@@ -8973,11 +8978,10 @@ pub(crate) trait TextureObject {
+     }
+ 
+     /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
+-    /// texture: not aliased with any overlapping heap placement (`Placement::linked`) and not
+-    /// backed by a buffer.
++    /// texture: any non-buffer-backed texture (including heap-placed textures, whose overlapping
++    /// alias writes are invalidated per linked texture hazard in `Building::aliases`).
+     fn shadow_trackable(&self) -> bool {
+-        !self.object().place.as_ref().is_some_and(|p| p.linked())
+-            && self.backing() != TextureBacking::Buffer
++        self.backing() != TextureBacking::Buffer
+     }
+ 
+     /// Whether it reads through a swizzle other than each channel's own.
