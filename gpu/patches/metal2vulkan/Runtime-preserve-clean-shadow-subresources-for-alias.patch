@@ -42,7 +42,7 @@ Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
  5 files changed, 141 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
-index ad86bc4..bbc0149 100644
+index ad86bc4d7d49837c337b2ea03169a5aeace403b5..bbc014968da71bbfb1338d885d9e94776dde7b1e 100644
 --- a/crates/metal2vulkan-runtime/src/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/alias.rs
 @@ -125,11 +125,12 @@ impl Moved {
@@ -141,7 +141,7 @@ index ad86bc4..bbc0149 100644
      /// segment: a write of one that nothing in the command buffer wrote, nor any of its links; or
      /// a read of one unmoved as it is encoded that no command of the command buffer used before.
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
-index bbf9eca..217cf0a 100644
+index bbf9eca4a6e059cbdd81c597e5698acf2315e748..217cf0a4f8c4fd39a77fdf9a98ac490f68dd49c6 100644
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
 @@ -515,7 +515,7 @@ impl BufferInner {
@@ -154,7 +154,7 @@ index bbf9eca..217cf0a 100644
              core: Arc::clone(core),
              id: core.ids.take(),
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 1173c80..d163fe7 100644
+index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..d163fe75a9c20f29e6bf9db80f0680c9a3ede728 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -387,8 +387,8 @@ pub(crate) struct Building {
@@ -208,7 +208,7 @@ index 1173c80..d163fe7 100644
          if !rendering && !self.last().signals.is_empty() {
              self.split()?;
 diff --git a/crates/metal2vulkan-runtime/src/hazard.rs b/crates/metal2vulkan-runtime/src/hazard.rs
-index a140f04..6c9b435 100644
+index a140f044a0fd5ef9f012984f0aa055b5bb90a3f3..6c9b43512d802419453af2b841d0d0a7d7008414 100644
 --- a/crates/metal2vulkan-runtime/src/hazard.rs
 +++ b/crates/metal2vulkan-runtime/src/hazard.rs
 @@ -224,6 +224,43 @@ impl Ids {
@@ -284,7 +284,7 @@ index a140f04..6c9b435 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154..c7aa191 100644
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..c7aa1913c73c6ba9dc681fc49cefd6f141455d44 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2546,6 +2546,11 @@ impl Device {
@@ -332,6 +332,3 @@ index 87b2154..c7aa191 100644
      }
  
      /// Whether it reads through a swizzle other than each channel's own.
--- 
-2.43.0
-
