@@ -21,23 +21,28 @@ per-hazard invalidation:
   from UNDEFINED or head-of-segment check may occur).
 - A first read of an unmoved placement invalidates its own hazard_id.
 
+Guard the early resource ID reservation in texture creation with an RAII
+ReservedId wrapper so failed texture creations return the ID to Ids instead
+of leaking it.
+
 Measured on Galaxy S25 (Adreno 830, GPU/system, 60s iOS 27.2.1 session with
 Home/Widgets/Control Center Liquid Glass blurs):
 - shadow copies/pass: 0.734 -> 0.294 (-60.0%)
-- shadow copy bandwidth/pass: 78.9 KiB -> 27.0 KiB (-65.8%; 3855.7 MiB -> 1255.9 MiB)
+- shadow copy bandwidth/pass: 77.0 KiB -> 27.0 KiB (-64.9%; 3855.7 MiB / 51247 passes -> 1255.9 MiB / 47623 passes)
 - rt-home-moves/present: 30.4 -> 26.7 (-12.2%)
 
 Upstream-Status: Pending
 Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/alias.rs   | 39 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/alias.rs   | 39 +++++++++++++-
  crates/metal2vulkan-runtime/src/buffer.rs  |  2 +-
- crates/metal2vulkan-runtime/src/command.rs | 36 +++++++++++++++++---
- crates/metal2vulkan-runtime/src/texture.rs | 16 +++++----
- 4 files changed, 80 insertions(+), 13 deletions(-)
+ crates/metal2vulkan-runtime/src/command.rs | 36 +++++++++++--
+ crates/metal2vulkan-runtime/src/hazard.rs  | 61 ++++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs | 16 +++---
+ 5 files changed, 141 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
-index ad86bc4d7d49837c337b2ea03169a5aeace403b5..bbc014968da71bbfb1338d885d9e94776dde7b1e 100644
+index ad86bc4..bbc0149 100644
 --- a/crates/metal2vulkan-runtime/src/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/alias.rs
 @@ -125,11 +125,12 @@ impl Moved {
@@ -136,7 +141,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..bbc014968da71bbfb1338d885d9e9477
      /// segment: a write of one that nothing in the command buffer wrote, nor any of its links; or
      /// a read of one unmoved as it is encoded that no command of the command buffer used before.
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
-index bbf9eca4a6e059cbdd81c597e5698acf2315e748..217cf0a4f8c4fd39a77fdf9a98ac490f68dd49c6 100644
+index bbf9eca..217cf0a 100644
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
 @@ -515,7 +515,7 @@ impl BufferInner {
@@ -149,7 +154,7 @@ index bbf9eca4a6e059cbdd81c597e5698acf2315e748..217cf0a4f8c4fd39a77fdf9a98ac490f
              core: Arc::clone(core),
              id: core.ids.take(),
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..d163fe75a9c20f29e6bf9db80f0680c9a3ede728 100644
+index 1173c80..d163fe7 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -387,8 +387,8 @@ pub(crate) struct Building {
@@ -202,18 +207,94 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..d163fe75a9c20f29e6bf9db80f0680c9
          }
          if !rendering && !self.last().signals.is_empty() {
              self.split()?;
+diff --git a/crates/metal2vulkan-runtime/src/hazard.rs b/crates/metal2vulkan-runtime/src/hazard.rs
+index a140f04..6c9b435 100644
+--- a/crates/metal2vulkan-runtime/src/hazard.rs
++++ b/crates/metal2vulkan-runtime/src/hazard.rs
+@@ -224,6 +224,43 @@ impl Ids {
+     pub(crate) fn give_back(&self, id: u32) {
+         crate::device::lock(&self.state).free.push(id);
+     }
++
++    /// Reserves an id in an RAII guard that returns it on drop unless transferred via
++    /// [`ReservedId::into_inner`].
++    pub(crate) fn reserve(&self) -> ReservedId<'_> {
++        ReservedId {
++            ids: self,
++            id: self.take(),
++            armed: true,
++        }
++    }
++}
++
++/// RAII guard for a resource id taken from [`Ids`]; returns it on drop unless transferred via
++/// [`into_inner`](Self::into_inner).
++pub(crate) struct ReservedId<'a> {
++    ids: &'a Ids,
++    id: u32,
++    armed: bool,
++}
++
++impl ReservedId<'_> {
++    pub(crate) fn id(&self) -> u32 {
++        self.id
++    }
++
++    pub(crate) fn into_inner(mut self) -> u32 {
++        self.armed = false;
++        self.id
++    }
++}
++
++impl Drop for ReservedId<'_> {
++    fn drop(&mut self) {
++        if self.armed {
++            self.ids.give_back(self.id);
++        }
++    }
+ }
+ 
+ /// A heap's id in the hazard sets, which every resource placed in the heap takes there in place
+@@ -354,3 +391,27 @@ impl HeapIds {
+         crate::device::lock(&self.state).heaps.len()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::Ids;
++
++    #[test]
++    fn reserved_id_returns_to_pool_on_early_drop_and_transfers_on_into_inner() {
++        let ids = Ids::new();
++        let first = ids.reserve().id();
++        // Dropped without into_inner(): repeated failed reservations must reuse the same ID
++        // rather than monotonically advancing `next`.
++        for _ in 0..8 {
++            let guard = ids.reserve();
++            assert_eq!(guard.id(), first);
++        }
++        // Transferring ownership keeps the ID allocated until explicitly returned.
++        let kept = ids.reserve().into_inner();
++        assert_eq!(kept, first);
++        let second = ids.reserve().into_inner();
++        assert_eq!(second, first + 1);
++        ids.give_back(kept);
++        assert_eq!(ids.reserve().into_inner(), first);
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..eb1df13ebfc6327183d78cd771fc5af03037b3c8 100644
+index 87b2154..c7aa191 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2546,6 +2546,11 @@ impl Device {
          // use in the command stream moves it from undefined, after every command before it, and
          // no upload does.
          // A second plane lies past it in the range, and moves with it, to its own home layout.
-+        let id = core.ids.take();
++        let reserved_id = core.ids.reserve();
 +        let hazard = match &named {
 +            Some(named) if named.form == Form::InPlace => named.buffer.id(),
-+            _ => id,
++            _ => reserved_id.id(),
 +        };
          let place = (heap_id.as_ref().zip(heap_at)).map(|(heap, at)| {
              let moved = Moved {
@@ -232,7 +313,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..eb1df13ebfc6327183d78cd771fc5af0
              index,
              word,
 -            id: core.ids.take(),
-+            id,
++            id: reserved_id.into_inner(),
              heap: heap_id,
              place,
              named,
@@ -251,3 +332,6 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..eb1df13ebfc6327183d78cd771fc5af0
      }
  
      /// Whether it reads through a swizzle other than each channel's own.
+-- 
+2.43.0
+
