@@ -257,6 +257,8 @@ void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
 bool set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Lock-free seqlock snapshot of the calling process's own container path (false if empty).
+bool self_container(char* out, size_t cap);
 // Lock-free check for whether the calling process currently has a non-empty container.
 bool has_container();
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.

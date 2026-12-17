@@ -459,7 +459,10 @@ class ExtensionTable {
   }
 
   void clear() {
-    for (int i = 0; i < kMaxExtensions; ++i) entries_[i] = {};
+    if (count_ == 0) return;
+    for (int i = 0; i < kMaxExtensions; ++i) {
+      if (entries_[i].active) entries_[i] = {};
+    }
     count_ = 0;
   }
 
@@ -531,8 +534,16 @@ void before_fork();
 void after_fork(bool is_child);
 void on_exec(const char* canonical_exe_path);
 
+enum class CheckResult {
+  kAllow,
+  kDeny,
+  kUnsupported,    // cross-process check on a protected path where remote extensions are not visible
+  kNoSuchProcess,  // target_pid does not exist
+};
+
 bool host_path_denied(const char* host_path, bool need_write);
 bool guest_path_denied(const char* guest_path, bool need_write);
+CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
 bool caller_may_manage_containers();
 
 // Returns 0 on success or a Darwin errno (EPERM, EINVAL, ENOMEM).

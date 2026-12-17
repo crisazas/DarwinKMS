@@ -288,6 +288,14 @@ static void test_extension_table_and_policy() {
   check("release frees slot for reuse", exts.release(handles[0]) && exts.add(sb::Access::kNone, nullptr) > 0);
   exts.clear();
   check("clear empties ExtensionTable", exts.count() == 0);
+  // Clearing an already-empty table is a fast no-op and subsequent add/clear still works.
+  exts.clear();
+  check("clear on empty ExtensionTable remains empty", exts.count() == 0);
+  int64_t h_one = exts.add(sb::Access::kReadOnly, app_b);
+  check("re-add after clear succeeds", h_one > 0 && exts.count() == 1);
+  exts.clear();
+  check("selective clear revokes active entry",
+        exts.count() == 0 && !exts.allows(app_b, false) && !exts.release(h_one));
 }
 
 static void test_container_manager_auth() {

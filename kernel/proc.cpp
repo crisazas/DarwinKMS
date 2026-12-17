@@ -146,6 +146,7 @@ struct Proc {
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
   char container[512];            // sandbox data container path, if containerized
   std::atomic<bool> has_container;
+  std::atomic<uint32_t> container_seq;  // seqlock (odd while writing container)
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
@@ -1448,8 +1449,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
+      const uint32_t seq = self().container_seq.load(std::memory_order_relaxed);
+      self().container_seq.store(seq + 1, std::memory_order_release);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
       self().has_container.store(true, std::memory_order_release);
+      self().container_seq.store(seq + 2, std::memory_order_release);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -1849,6 +1853,8 @@ bool set_container(int32_t pid, const char* path) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid ? pid : self().pid);
   if (!p) return false;
+  const uint32_t seq = p->container_seq.load(std::memory_order_relaxed);
+  p->container_seq.store(seq + 1, std::memory_order_release);
   if (path && path[0]) {
     snprintf(p->container, sizeof p->container, "%s", path);
     p->has_container.store(true, std::memory_order_release);
@@ -1856,6 +1862,7 @@ bool set_container(int32_t pid, const char* path) {
     p->container[0] = 0;
     p->has_container.store(false, std::memory_order_release);
   }
+  p->container_seq.store(seq + 2, std::memory_order_release);
   return true;
 }
 
@@ -1870,16 +1877,49 @@ void consume_container(const char* path) {
   shm::Hold h(g->lock);
   Proc& p = self();
   if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  const uint32_t seq = p.container_seq.load(std::memory_order_relaxed);
+  p.container_seq.store(seq + 1, std::memory_order_release);
   snprintf(p.container, sizeof p.container, "%s", p.pending_container);
   p.has_container.store(p.container[0] != '\0', std::memory_order_release);
+  p.container_seq.store(seq + 2, std::memory_order_release);
   p.pending_container[0] = 0;
 }
 
 bool has_container() { return g && self().has_container.load(std::memory_order_acquire); }
 
-bool container_of_pid(int32_t pid, char* out, size_t cap) {
+bool self_container(char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!g) return false;
+  Proc& p = self();
+  if (!p.has_container.load(std::memory_order_acquire)) return false;
+  for (int tries = 0; tries < 8; ++tries) {
+    const uint32_t s1 = p.container_seq.load(std::memory_order_acquire);
+    if (s1 & 1u) continue;
+    char tmp[sizeof(Proc::container)];
+    memcpy(tmp, p.container, sizeof tmp);
+    tmp[sizeof(tmp) - 1] = '\0';
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t s2 = p.container_seq.load(std::memory_order_relaxed);
+    if (s1 == s2) {
+      if (!tmp[0]) return false;
+      snprintf(out, cap, "%s", tmp);
+      return true;
+    }
+  }
   shm::Hold h(g->lock);
-  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p.container[0]) return false;
+  snprintf(out, cap, "%s", p.container);
+  return true;
+}
+
+bool container_of_pid(int32_t pid, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!g) return false;
+  if (pid == 0 || pid == self().pid) return self_container(out, cap);
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
   if (!p || !p->container[0]) return false;
   snprintf(out, cap, "%s", p->container);
   return true;

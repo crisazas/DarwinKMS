@@ -2971,7 +2971,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         uint64_t result = 0;
         if (!args[2]) {
           result = proc::sandboxed(target_pid) ? 1 : 0;
-        } else if (target_pid == 0 || target_pid == proc::self_pid()) {
+        } else {
           char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
           const bool is_read = strncmp(op, "file-read", 9) == 0;
@@ -2985,7 +2985,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                 char hp[path::kMax], canon[path::kMax];
                 const char* target = gpth;
                 if (path::resolve(gpth, true, hp, canon) == 0 && canon[0] == '/') target = canon;
-                if (sandbox::guest_path_denied(target, is_write)) result = 1;
+                switch (sandbox::check_path_for_pid(target_pid, target, is_write)) {
+                  case sandbox::CheckResult::kAllow:
+                    result = 0;
+                    break;
+                  case sandbox::CheckResult::kDeny:
+                    result = 1;
+                    break;
+                  case sandbox::CheckResult::kNoSuchProcess:
+                    return Sys::fail(d::ESRCH_);
+                  case sandbox::CheckResult::kUnsupported:
+                    return Sys::fail(d::ENOTSUP_);
+                }
               }
             }
           }

@@ -86,8 +86,19 @@ bool resolve_subject_canonical(const char* subj, char* out, size_t cap) {
 }
 
 bool current_self_container(char* out, size_t cap) {
-  out[0] = '\0';
-  return proc::container_of_pid(0, out, cap);
+  return proc::self_container(out, cap);
+}
+
+bool exe_has_bypass_entitlement(const char* exe_path) {
+  if (!exe_path || !exe_path[0]) return false;
+  char val[16];
+  return trap::entitlement(exe_path, "com.apple.private.security.container-manager", val,
+                           sizeof val) ||
+         trap::entitlement(exe_path, "com.apple.private.sandbox.container-manager", val,
+                           sizeof val) ||
+         trap::entitlement(exe_path, "com.apple.private.security.no-sandbox", val, sizeof val) ||
+         trap::entitlement(exe_path, "com.apple.private.security.storage.AppDataContainers", val,
+                           sizeof val);
 }
 
 bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
@@ -162,6 +173,41 @@ bool guest_path_denied(const char* guest_path, bool need_write) {
   return evaluate_guest_path_denied(guest_path, need_write);
 }
 
+CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write) {
+  if (!g_shared || !g_shared->ready || !guest_path || guest_path[0] != '/') {
+    return CheckResult::kAllow;
+  }
+  if (target_pid == 0 || target_pid == proc::self_pid()) {
+    return evaluate_guest_path_denied(guest_path, need_write) ? CheckResult::kDeny
+                                                              : CheckResult::kAllow;
+  }
+  proc::Cred cred{};
+  if (!proc::cred_of_pid(target_pid, &cred)) return CheckResult::kNoSuchProcess;
+  if (cred.euid == 0) return CheckResult::kAllow;
+
+  char target_container[kMaxPathLen];
+  if (!proc::container_of_pid(target_pid, target_container, sizeof target_container)) {
+    return CheckResult::kAllow;
+  }
+
+  char norm[kMaxSubjectLen];
+  if (!target_requires_extension(target_container, guest_path, norm, sizeof norm)) {
+    return CheckResult::kAllow;
+  }
+
+  char target_exe[path::kMax];
+  proc::ExecImage target_img{};
+  if (proc::image_of(target_pid, target_exe, sizeof target_exe, &target_img) &&
+      exe_has_bypass_entitlement(target_exe)) {
+    return CheckResult::kAllow;
+  }
+
+  // Consumed sandbox extensions are process-local, so cross-process queries for a protected
+  // path (another app's Data container or /private/var/{Keychains,keybags}) cannot determine
+  // whether the target holds a matching extension; report ENOTSUP instead of unconditional allow.
+  return CheckResult::kUnsupported;
+}
+
 bool caller_may_manage_containers() {
   char self_container[kMaxPathLen];
   current_self_container(self_container, sizeof self_container);
@@ -176,15 +222,19 @@ int issue_extension(const char* ext_class, uint32_t type, const char* subject, u
   if (strlen(ext_class) >= kMaxClassLen || strlen(subject) >= kMaxSubjectLen) return d::EINVAL_;
   if (strchr(ext_class, ';') != nullptr) return d::EINVAL_;
 
+  const char* token_subject = subject;
+  char canon_subject[kMaxSubjectLen];
   const bool is_container = strcmp(ext_class, "com.apple.sandbox.container") == 0;
   if (is_container) {
     if (!caller_may_manage_containers()) return d::EPERM_;
   } else {
     Access mode = classify_extension(ext_class, type, subject);
     if (mode != Access::kNone) {
-      char canon[kMaxSubjectLen];
-      if (!resolve_subject_canonical(subject, canon, sizeof canon)) return d::EINVAL_;
-      if (evaluate_guest_path_denied(canon, mode == Access::kReadWrite)) return d::EPERM_;
+      if (!resolve_subject_canonical(subject, canon_subject, sizeof canon_subject)) return d::EINVAL_;
+      if (evaluate_guest_path_denied(canon_subject, mode == Access::kReadWrite)) return d::EPERM_;
+      // Authenticate the canonical file subject established at issuance so later symlink/alias
+      // mutations between issue and consume cannot redirect or invalidate the grant.
+      token_subject = canon_subject;
     }
   }
 
@@ -193,7 +243,7 @@ int issue_extension(const char* ext_class, uint32_t type, const char* subject, u
   f.type = type;
   f.flags = flags;
   snprintf(f.ext_class, sizeof f.ext_class, "%s", ext_class);
-  snprintf(f.subject, sizeof f.subject, "%s", subject);
+  snprintf(f.subject, sizeof f.subject, "%s", token_subject);
   if (!issue_token(g_shared->key, f, out_tok, out_cap)) return d::EINVAL_;
   return 0;
 }
@@ -209,7 +259,9 @@ int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
   Access mode = is_container ? Access::kNone : classify_extension(f.ext_class, f.type, f.subject);
   char canon[kMaxPathLen] = {};
   if (mode != Access::kNone) {
-    if (!resolve_subject_canonical(f.subject, canon, sizeof canon)) return d::EINVAL_;
+    // Use the already-canonicalized subject authenticated in the token without re-resolving
+    // filesystem aliases at consume time.
+    if (!normalize_guest_path(f.subject, canon, sizeof canon)) return d::EINVAL_;
   }
 
   int64_t handle = -1;

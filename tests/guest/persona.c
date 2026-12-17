@@ -199,6 +199,36 @@ int main(int argc, char** argv) {
     free(ro_tok);
     printf("containerized child: %s (exit %d)\n", cok ? "ok" : "FAIL", WIFEXITED(wst) ? WEXITSTATUS(wst) : -1);
     bad += !cok;
+
+    // Canonical subject stability across issue and consume: a symlink retargeted after
+    // issuance must keep the token bound to the original canonical path, not the new target.
+    char alias_dir[] = "/tmp/sb_alias_XXXXXX";
+    if (mkdtemp(alias_dir) != NULL) {
+      char target_a[256], target_b[256], link_p[256];
+      snprintf(target_a, sizeof target_a, "%s/a", alias_dir);
+      snprintf(target_b, sizeof target_b, "%s/b", alias_dir);
+      snprintf(link_p, sizeof link_p, "%s/link", alias_dir);
+      mkdir(target_a, 0755);
+      mkdir(target_b, 0755);
+      int sym_ok = symlink(target_a, link_p) == 0;
+      char* alias_tok = sym_ok ? sandbox_extension_issue_file("com.apple.app-sandbox.read", link_p, 0) : NULL;
+      unlink(link_p);
+      int retarget_ok = symlink(target_b, link_p) == 0;
+      int has_a = alias_tok != NULL && strstr(alias_tok, target_a) != NULL &&
+                  strstr(alias_tok, target_b) == NULL;
+      int64_t ah = alias_tok ? sandbox_extension_consume(alias_tok) : -1;
+      int rel_ok = ah > 0 && sandbox_extension_release(ah) == 0;
+      free(alias_tok);
+      unlink(link_p);
+      rmdir(target_a);
+      rmdir(target_b);
+      rmdir(alias_dir);
+      printf("alias-stable token: sym %d retarget %d has_canon_a %d consume_release %d\n",
+             sym_ok, retarget_ok, has_a, rel_ok);
+      bad += !sym_ok || !retarget_ok || !has_a || !rel_ok;
+    } else {
+      bad += 1;
+    }
   }
 
   // sandbox_check with no operation asks whether a process is sandboxed. This program has
