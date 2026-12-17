@@ -99,7 +99,6 @@ constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
-constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
@@ -4130,31 +4129,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
         // from boot on (what waits for "first unlock" goes ahead).
         oscal[0] = 2 | 4;
-      } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
-        // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-        // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-        // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-        // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-        // that only unwraps as the class it was wrapped for.
-        uint32_t env[2] = {kWrappedKeyMagic, scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0};
-        if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = static_cast<uint32_t>(8 + inband.size());
-        obytes.resize(inband_out);
-        memcpy(obytes.data(), env, 8);
-        memcpy(obytes.data() + 8, inband.data(), inband.size());
-        if (scalar_out >= 1) oscal[0] = env[1];
+      } else if (cls == "AppleKeyStore" && selector == 10) {
+        // aks_wrap_key(handle, class, [flags]; inband=key) -> wrapped key, class.
+        const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
+        const uint32_t cls_id = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        std::vector<uint8_t> wrapped;
+        const int32_t r = aks::wrap_key(handle, cls_id,
+                                        reinterpret_cast<const uint8_t*>(inband.data()),
+                                        inband.size(), wrapped);
+        if (r) { out.ret = r; return true; }
+        if (inband_out < wrapped.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(wrapped.size());
+        obytes.assign(wrapped.begin(), wrapped.end());
+        if (scalar_out >= 1) oscal[0] = cls_id;
       } else if (cls == "AppleKeyStore" && selector == 11) {
-        // aks_unwrap_key(wrapped, class, handle) -> key
-        uint32_t env[2] = {};
-        if (inband.size() >= 8) memcpy(env, inband.data(), 8);
-        uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
-        if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
-            inband_out < inband.size() - 8) {
-          out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
-          return true;
-        }
-        inband_out = static_cast<uint32_t>(inband.size() - 8);
-        obytes.assign(inband.begin() + 8, inband.end());
+        // aks_unwrap_key(handle, class; inband=wrapped) -> key
+        const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
+        const uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        std::vector<uint8_t> plain;
+        const int32_t r = aks::unwrap_key(handle, cls_wanted,
+                                          reinterpret_cast<const uint8_t*>(inband.data()),
+                                          inband.size(), plain);
+        if (r) { out.ret = r; return true; }
+        if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(plain.size());
+        obytes.assign(plain.begin(), plain.end());
+        aks::crypto::secure_zero(plain.data(), plain.size());
       } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
         // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
         // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as

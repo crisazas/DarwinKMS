@@ -837,6 +837,12 @@ static void test_aks_ref_key_dispatch() {
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
   constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+  static constexpr uint8_t kAksTestKey[aks::kMasterKeySize] = {
+      0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+      0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+  };
+  aks::set_master_key_for_test(kAksTestKey);
 
   std::string match, type;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
@@ -996,6 +1002,18 @@ static void test_aks_ref_key_dispatch() {
                logged.find("AppleKeyStore type 0 selector 11") != std::string::npos &&
                logged.find("AppleKeyStore type 0 selector 43") != std::string::npos,
            1);
+    expect("AKS selector 10 wraps 16B key to 24B ciphertext without leaking plaintext",
+           unwrap_in.size() == 24 &&
+               memmem(unwrap_in.data(), unwrap_in.size(), wrap_secret, sizeof wrap_secret) == nullptr,
+           1);
+    expect("AKS selector 11 rejects mismatched keybag handle",
+           call_method(aks_conn, 11, {1, 10}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret, kBadArg);
+    expect("AKS selector 10 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 10, {0, aks::kKeyClassAkpu, 0}, wrap_secret, sizeof wrap_secret, 128, 1).ret,
+           kNotFound);
+    expect("AKS selector 11 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 11, {0, aks::kKeyClassAkpu}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret,
+           kNotFound);
   }
 
   // Unknown AKS selector 43 op and non-symmetric key type return kIOReturnUnsupported

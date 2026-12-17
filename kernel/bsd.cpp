@@ -89,7 +89,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
-Sys csops(Ctx& c, const uint64_t* a);
+Sys csops(Ctx& c, const uint64_t* a, bool with_audit_token);
 
 namespace {
 
@@ -2885,7 +2885,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!vm::range_in_guest(a[0], 8)) return Sys::fail(d::EFAULT_);
       memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
       return Sys::ok();
-    case B_csops: case B_csops_audittoken: return csops(c, a);
+    case B_csops: return csops(c, a, false);
+    case B_csops_audittoken: return csops(c, a, true);
     case B_ptrace:
       // PT_DENY_ATTACH (31): no debugger is attached; accept cleanly.
       return a[0] == 31 ? Sys::ok() : Sys::fail(d::EPERM_);
