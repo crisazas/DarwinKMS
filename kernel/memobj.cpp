@@ -1206,11 +1206,14 @@ void coalesce_subpage_tails(std::vector<Region>& regs) {
         if (tail.hi == g_end) {
           ++i;
           // If the original private file mapping continued past the guest page (len > guest_end),
-          // rejoin its contiguous remainder only when it belongs to the exact same backing file.
+          // rejoin its contiguous remainder only when it belongs to the exact same backing file
+          // and ends on a guest page boundary (so a separately mapped partial mapping of the same
+          // file keeps its own sub-page tail coalesced on the next iteration).
           if (i + 1 < regs.size()) {
             const Region& rest = regs[i + 1];
             if (!rest.shared && rest.inode == cur.inode && rest.dev == cur.dev &&
                 rest.lo == cur.hi && rest.prot == cur.prot &&
+                (rest.hi & (vm::kPage - 1)) == 0 &&
                 rest.offset == cur.offset + (rest.lo - cur.lo)) {
               cur.hi = rest.hi;
               ++i;
@@ -1236,13 +1239,51 @@ bool region_from_maps_fd(int fd, uint64_t at, Region* out) {
   if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
     return found;
   }
-  std::vector<Region> regs;
-  if (!read_maps_snapshot(fd, glo, ghi, &regs)) return false;
-  auto it = std::upper_bound(regs.begin(), regs.end(), at,
-                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
-  if (it == regs.end()) return false;
-  *out = *it;
-  return true;
+  // Streaming bounded fallback when PROCMAP_QUERY is unavailable or hits a sub-page split:
+  // begin at most one guest page before `start` (to catch a split mapping immediately preceding
+  // a file remainder at `start`) and stop as soon as the first region ending above `at` and up
+  // to two following VMAs (tail + optional remainder) have been observed.
+  const uint64_t scan_from = start >= glo + vm::kPage ? start - vm::kPage : glo;
+  MapsReader reader(scan_from, glo, ghi);
+  char* chunk = maps_scratch().chunk;
+  constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
+  std::vector<Region> window;
+  window.reserve(6);
+  size_t seen_above = 0;
+  bool done = false;
+  while (!done) {
+    const ssize_t got = read(fd, chunk, kChunkCap);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (got == 0) break;
+    done = reader.take_all(chunk, static_cast<size_t>(got),
+                           [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                             if (seen_above >= 3) return;
+                             // Keep at most the two immediately preceding VMAs below `at` (file
+                             // prefix + anonymous tail of a split guest page) plus the first region
+                             // ending above `at` and up to two trailing VMAs.
+                             if (hi <= at) {
+                               if (window.size() >= 2) window.erase(window.begin());
+                               window.push_back(
+                                   {lo, hi, off, prot, shared, reader.dev, reader.inode});
+                               return;
+                             }
+                             window.push_back(
+                                 {lo, hi, off, prot, shared, reader.dev, reader.inode});
+                             ++seen_above;
+                           });
+    if (seen_above >= 3) break;
+  }
+  coalesce_subpage_tails(window);
+  for (const Region& r : window) {
+    if (r.hi > at) {
+      *out = r;
+      return true;
+    }
+  }
+  return false;
 }
 
 bool region(uint64_t at, Region* out) {

@@ -27,6 +27,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
+#include "../../kernel/maps_reader.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -1326,6 +1327,23 @@ int main() {
               distinct_files[1].offset == 0x4000 && distinct_files[1].inode == 200,
           "coalesce_subpage_tails: distinct adjacent files stay separate guest-aligned regions");
 
+    // Case 2b: two adjacent partial mappings of the SAME file (e.g. 8 KiB mapped 16 KiB, grown
+    // to 24 KiB, then mapped +16 KiB..+32 KiB) must coalesce each partial page with its own tail
+    // rather than absorbing the second 8 KiB prefix and leaving its tail orphaned at +24 KiB.
+    std::vector<memobj::Region> same_inode_two_partials = {
+        {base, base + 0x2000, 0, PROT_READ, false, 1, 100},
+        {base + 0x2000, base + 0x4000, 0, PROT_READ, false, 0, 0},
+        {base + 0x4000, base + 0x6000, 0x4000, PROT_READ, false, 1, 100},
+        {base + 0x6000, base + 0x8000, 0, PROT_READ, false, 0, 0},
+    };
+    memobj::coalesce_subpage_tails(same_inode_two_partials);
+    check(same_inode_two_partials.size() == 2 && same_inode_two_partials[0].lo == base &&
+              same_inode_two_partials[0].hi == base + 0x4000 &&
+              same_inode_two_partials[1].lo == base + 0x4000 &&
+              same_inode_two_partials[1].hi == base + 0x8000 &&
+              same_inode_two_partials[1].offset == 0x4000,
+          "coalesce_subpage_tails: same-inode adjacent partial mappings keep 16 KiB boundaries");
+
     // Case 3: 8 KiB file with a separate anonymous guard page at +16 KiB that Linux merged with
     // the [8K,16K) anonymous tail into [8K,32K).
     std::vector<memobj::Region> merged_guard = {
@@ -1384,18 +1402,26 @@ int main() {
                   r1.offset == 0,
               "region tail: query inside sub-page tail reports parent 32 KiB guest region");
 
-        // Cross-task helper region_from_maps_fd() reports identical guest-aligned boundaries.
-        int mfd0 = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-        int mfd1 = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-        memobj::Region x0{}, x1{};
-        check(mfd0 >= 0 && memobj::region_from_maps_fd(mfd0, va, &x0) && x0.lo == va &&
-                  x0.hi == va + map_len && x0.offset == 0,
-              "region tail: cross-task query at base reports 32 KiB guest region");
-        check(mfd1 >= 0 && memobj::region_from_maps_fd(mfd1, va + vm::kPage, &x1) && x1.lo == va &&
-                  x1.hi == va + map_len && x1.offset == 0,
-              "region tail: cross-task query at +16 KiB reports 32 KiB guest region");
-        if (mfd0 >= 0) close(mfd0);
-        if (mfd1 >= 0) close(mfd1);
+        // Cross-task helper region_from_maps_fd() reports identical guest-aligned boundaries,
+        // both with PROCMAP_QUERY enabled and on the bounded streaming text fallback path.
+        const bool saved_pq = memobj::procmap_query_enabled().load(std::memory_order_relaxed);
+        for (bool use_pq : {saved_pq, false}) {
+          memobj::procmap_query_enabled().store(use_pq, std::memory_order_relaxed);
+          int mfd0 = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+          int mfd1 = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+          memobj::Region x0{}, x1{};
+          check(mfd0 >= 0 && memobj::region_from_maps_fd(mfd0, va, &x0) && x0.lo == va &&
+                    x0.hi == va + map_len && x0.offset == 0,
+                use_pq ? "region tail: cross-task query at base reports 32 KiB guest region"
+                       : "region tail: cross-task text fallback at base reports 32 KiB region");
+          check(mfd1 >= 0 && memobj::region_from_maps_fd(mfd1, va + vm::kPage, &x1) &&
+                    x1.lo == va && x1.hi == va + map_len && x1.offset == 0,
+                use_pq ? "region tail: cross-task query at +16 KiB reports 32 KiB guest region"
+                       : "region tail: cross-task text fallback at +16 KiB reports 32 KiB region");
+          if (mfd0 >= 0) close(mfd0);
+          if (mfd1 >= 0) close(mfd1);
+        }
+        memobj::procmap_query_enabled().store(saved_pq, std::memory_order_relaxed);
 
         vm::release(va, map_len);
         memobj::bump_maps_gen();
