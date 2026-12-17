@@ -89,18 +89,6 @@ bool current_self_container(char* out, size_t cap) {
   return proc::self_container(out, cap);
 }
 
-bool exe_has_bypass_entitlement(const char* exe_path) {
-  if (!exe_path || !exe_path[0]) return false;
-  char val[16];
-  return trap::entitlement(exe_path, "com.apple.private.security.container-manager", val,
-                           sizeof val) ||
-         trap::entitlement(exe_path, "com.apple.private.sandbox.container-manager", val,
-                           sizeof val) ||
-         trap::entitlement(exe_path, "com.apple.private.security.no-sandbox", val, sizeof val) ||
-         trap::entitlement(exe_path, "com.apple.private.security.storage.AppDataContainers", val,
-                           sizeof val);
-}
-
 bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
   const uint32_t euid = proc::cred().euid;
@@ -141,7 +129,10 @@ void on_exec(const char* canonical_exe_path) {
   g_bypass_entitlement = false;
   g_container_manager_entitlement = false;
   g_exe_path[0] = '\0';
-  if (!canonical_exe_path || !canonical_exe_path[0]) return;
+  if (!canonical_exe_path || !canonical_exe_path[0]) {
+    proc::set_sandbox_bypass(false);
+    return;
+  }
 
   snprintf(g_exe_path, sizeof g_exe_path, "%s", canonical_exe_path);
   char val[16];
@@ -159,6 +150,7 @@ void on_exec(const char* canonical_exe_path) {
                          val, sizeof val))) {
     g_bypass_entitlement = true;
   }
+  proc::set_sandbox_bypass(g_bypass_entitlement);
 }
 
 bool host_path_denied(const char* host_path, bool need_write) {
@@ -195,10 +187,9 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
     return CheckResult::kAllow;
   }
 
-  char target_exe[path::kMax];
-  proc::ExecImage target_img{};
-  if (proc::image_of(target_pid, target_exe, sizeof target_exe, &target_img) &&
-      exe_has_bypass_entitlement(target_exe)) {
+  // Use the running image's bypass decision published at exec (stable even if the binary on
+  // disk is replaced while target_pid remains alive).
+  if (proc::sandbox_bypass_of_pid(target_pid)) {
     return CheckResult::kAllow;
   }
 

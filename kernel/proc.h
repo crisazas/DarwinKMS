@@ -249,6 +249,11 @@ bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the running executable image carries a container-bypass entitlement (published at
+// exec in shared process state so remote sandbox_check queries use the running image's policy
+// even if the executable on disk is later replaced).
+void set_sandbox_bypass(bool bypass);
+bool sandbox_bypass_of_pid(int32_t pid);
 // Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
 bool tweak_injected(int32_t pid);
 // Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
@@ -257,7 +262,8 @@ void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
 bool set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
-// Lock-free seqlock snapshot of the calling process's own container path (false if empty).
+// Directly indexed, per-Proc-locked snapshot of the calling process's own container path
+// (avoids taking the global process-table lock or scanning PIDs).
 bool self_container(char* out, size_t cap);
 // Lock-free check for whether the calling process currently has a non-empty container.
 bool has_container();

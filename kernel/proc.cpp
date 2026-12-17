@@ -137,6 +137,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
                                   // daemon a tweak names (by the name it was started under)
@@ -144,9 +145,9 @@ struct Proc {
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
+  shm::Lock container_lock;       // per-Proc process-shared lock guarding container[]
   char container[512];            // sandbox data container path, if containerized
   std::atomic<bool> has_container;
-  std::atomic<uint32_t> container_seq;  // seqlock (odd while writing container)
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
@@ -1449,11 +1450,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
-      const uint32_t seq = self().container_seq.load(std::memory_order_relaxed);
-      self().container_seq.store(seq + 1, std::memory_order_release);
+      shm::Hold ch(self().container_lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
       self().has_container.store(true, std::memory_order_release);
-      self().container_seq.store(seq + 2, std::memory_order_release);
     }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
@@ -1482,8 +1481,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
-    if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
-    else memcpy(p.container, self().container, sizeof p.container);
+    if (spawn_container[0]) {
+      snprintf(p.container, sizeof p.container, "%s", spawn_container);
+    } else {
+      shm::Hold ch(self().container_lock);
+      memcpy(p.container, self().container, sizeof p.container);
+    }
     p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     if (have_persona) adopt_persona(p, persona);
     self().forks++;
@@ -1701,7 +1704,11 @@ trap::Sys fork() {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
-    memcpy(p.container, self().container, sizeof p.container);
+    p.sandbox_bypass = self().sandbox_bypass;
+    {
+      shm::Hold ch(self().container_lock);
+      memcpy(p.container, self().container, sizeof p.container);
+    }
     p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
@@ -1843,6 +1850,19 @@ bool sandboxed(int32_t pid) {
   return p && p->sandboxed;
 }
 
+void set_sandbox_bypass(bool bypass) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().sandbox_bypass = bypass;
+}
+
+bool sandbox_bypass_of_pid(int32_t pid) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  return p && p->sandbox_bypass;
+}
+
 bool tweak_injected(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
@@ -1853,8 +1873,7 @@ bool set_container(int32_t pid, const char* path) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid ? pid : self().pid);
   if (!p) return false;
-  const uint32_t seq = p->container_seq.load(std::memory_order_relaxed);
-  p->container_seq.store(seq + 1, std::memory_order_release);
+  shm::Hold ch(p->container_lock);
   if (path && path[0]) {
     snprintf(p->container, sizeof p->container, "%s", path);
     p->has_container.store(true, std::memory_order_release);
@@ -1862,7 +1881,6 @@ bool set_container(int32_t pid, const char* path) {
     p->container[0] = 0;
     p->has_container.store(false, std::memory_order_release);
   }
-  p->container_seq.store(seq + 2, std::memory_order_release);
   return true;
 }
 
@@ -1877,11 +1895,9 @@ void consume_container(const char* path) {
   shm::Hold h(g->lock);
   Proc& p = self();
   if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
-  const uint32_t seq = p.container_seq.load(std::memory_order_relaxed);
-  p.container_seq.store(seq + 1, std::memory_order_release);
+  shm::Hold ch(p.container_lock);
   snprintf(p.container, sizeof p.container, "%s", p.pending_container);
   p.has_container.store(p.container[0] != '\0', std::memory_order_release);
-  p.container_seq.store(seq + 2, std::memory_order_release);
   p.pending_container[0] = 0;
 }
 
@@ -1893,21 +1909,7 @@ bool self_container(char* out, size_t cap) {
   if (!g) return false;
   Proc& p = self();
   if (!p.has_container.load(std::memory_order_acquire)) return false;
-  for (int tries = 0; tries < 8; ++tries) {
-    const uint32_t s1 = p.container_seq.load(std::memory_order_acquire);
-    if (s1 & 1u) continue;
-    char tmp[sizeof(Proc::container)];
-    memcpy(tmp, p.container, sizeof tmp);
-    tmp[sizeof(tmp) - 1] = '\0';
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const uint32_t s2 = p.container_seq.load(std::memory_order_relaxed);
-    if (s1 == s2) {
-      if (!tmp[0]) return false;
-      snprintf(out, cap, "%s", tmp);
-      return true;
-    }
-  }
-  shm::Hold h(g->lock);
+  shm::Hold ch(p.container_lock);
   if (!p.container[0]) return false;
   snprintf(out, cap, "%s", p.container);
   return true;
@@ -1920,7 +1922,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
   if (pid == 0 || pid == self().pid) return self_container(out, cap);
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  if (!p || !p->container[0]) return false;
+  if (!p) return false;
+  shm::Hold ch(p->container_lock);
+  if (!p->container[0]) return false;
   snprintf(out, cap, "%s", p->container);
   return true;
 }
