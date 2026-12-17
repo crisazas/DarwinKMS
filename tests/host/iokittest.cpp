@@ -1076,6 +1076,16 @@ static void test_credential_manager() {
            static_cast<int32_t>(0xe00002db));  // kIOReturnNoSpace
     expect("room for a value", acm_call(conn, command(id), 4, reply, logged), 0);
   }
+  auto env_req = [&](uint32_t var) {
+    std::string req = command(0x19);
+    put32(req, var);
+    return req;
+  };
+  for (uint32_t var : {16u, 20u}) {
+    expect("absent macOS preboot env var", acm_call(conn, env_req(var), 128, reply, logged),
+           static_cast<int32_t>(0xe00002f0));  // kIOReturnNotFound
+  }
+  expect("other env var returns zero", acm_call(conn, env_req(69), 128, reply, logged), 0);
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which

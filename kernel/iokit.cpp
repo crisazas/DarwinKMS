@@ -4320,7 +4320,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // credential is held and no variable has a value.
           //   0x02 ContextDelete(id), 0x05 ContextAddCredentialWithScope, 0x06 and 0x09
           //   RemoveCredentialsBy..., no output: done;
-          //   0x19 GetEnvironmentVariable(id u32) -> its value, raw: 4 bytes, 0;
+          //   0x19 GetEnvironmentVariable(id u32) -> kIOReturnNotFound for absent macOS
+          //   preboot/SmartCard variables (acm.h), otherwise 4 bytes, 0;
           //   0x29 ContextGetData(id, type, ...) -> the data, raw: 4 bytes, 0;
           //   0x33 SEPControl -> a length (u32) and that many bytes (below);
           //   0x13 ContextGetExternalForm(id), no output: the external form is the
@@ -4331,7 +4332,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
-            case 0x19: case 0x29:
+            case 0x19:
+              if (acm::absent_env_variable(inband.data(), inband.size())) {
+                out.ret = kIOReturnNotFound;
+                return true;
+              }
+              [[fallthrough]];
+            case 0x29:
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);
