@@ -1365,13 +1365,16 @@ public final class SettingsActivity extends Activity {
         LinearLayout appearance = group(getString(R.string.settings_appearance));
         themePicker(appearance);
         Device current = Device.current(this);
+        TextView phoneZoomDetail = null;
+        PhoneDisplay phoneDisplay = null;
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
+            phoneDisplay = display;
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
+            phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
@@ -1423,10 +1426,17 @@ public final class SettingsActivity extends Activity {
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.cpuChosen(this)) {
             // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.
+            final TextView zoomDetail = phoneZoomDetail;
+            final PhoneDisplay zoomDisplay = phoneDisplay;
             LinearLayout cpu = group(null);
             ui.switchRow(cpu, getString(R.string.settings_cpu_rendering),
                     Device.current(this).words(getString(R.string.settings_cpu_rendering_detail)).toString(), true,
-                    (button, checked) -> Gpu.chooseCpu(this, checked));
+                    (button, checked) -> {
+                        Gpu.chooseCpu(this, checked);
+                        if (zoomDetail != null && zoomDisplay != null) {
+                            zoomDetail.setText(pointsLabel(zoomDisplay.requestedWidth, zoomDisplay));
+                        }
+                    });
             // What it takes on an iPhone: 2x (Kernel.boot) and Reduce Transparency
             // (Locales.reduceTransparency); the quality row above stays the GPU's.
             ui.footer(cpu, Device.current(this) == Device.PHONE ? getString(R.string.settings_cpu_rendering_lighter)
@@ -2150,9 +2160,13 @@ public final class SettingsActivity extends Activity {
                 return getString(R.string.phone_points_auto_cpu, cpuFit.points, cpuFit.mode());
             }
             PhoneDisplay fit = Device.phoneDisplay(this, PhoneDisplay.AUTO, current.quality);
-            int res = fit.nativeFit() ? R.string.phone_points_auto_native
-                    : fit.exceedsScreen() ? R.string.phone_points_auto_min
-                    : R.string.phone_points_auto;
+            int res;
+            switch (fit.autoFit()) {
+                case NATIVE: res = R.string.phone_points_auto_native; break;
+                case FITS: res = R.string.phone_points_auto; break;
+                case MIN_WIDTH: res = R.string.phone_points_auto_min; break;
+                default: res = R.string.phone_points_auto_fallback; break;
+            }
             return getString(res, fit.points, fit.mode(), fit.scale);
         }
         return getString(Device.phoneDisplay(this, requested, 3).nativeFit()

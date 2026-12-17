@@ -37,31 +37,46 @@ public final class PhoneDisplayTest {
         if (!a56.spec().equals("1080x2340@3") || !a56.nativeFit()) throw new AssertionError(a56.spec());
         PhoneDisplay a56Auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2340);
         if (a56Auto.requestedWidth != PhoneDisplay.AUTO || !a56Auto.spec().equals("1080x2340@3")
-                || !a56Auto.nativeFit() || a56Auto.exceedsScreen()) throw new AssertionError(a56Auto.spec());
+                || !a56Auto.nativeFit() || a56Auto.autoFit() != PhoneDisplay.AutoFit.NATIVE)
+            throw new AssertionError(a56Auto.spec());
         PhoneDisplay fhd20x9Auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2400);
-        if (!fhd20x9Auto.spec().equals("1080x2400@3") || !fhd20x9Auto.nativeFit() || fhd20x9Auto.exceedsScreen())
+        if (!fhd20x9Auto.spec().equals("1080x2400@3") || !fhd20x9Auto.nativeFit()
+                || fhd20x9Auto.autoFit() != PhoneDisplay.AutoFit.NATIVE)
             throw new AssertionError(fhd20x9Auto.spec());
         PhoneDisplay qhdAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1440, 3120);
-        if (!qhdAuto.spec().equals("1170x2538@3") || qhdAuto.exceedsScreen()) throw new AssertionError(qhdAuto.spec());
+        if (!qhdAuto.spec().equals("1170x2538@3") || qhdAuto.autoFit() != PhoneDisplay.AutoFit.FITS)
+            throw new AssertionError(qhdAuto.spec());
         PhoneDisplay hdAuto2x = new PhoneDisplay(PhoneDisplay.AUTO, 2, false, 720, 1600);
-        if (!hdAuto2x.spec().equals("720x1600@2") || !hdAuto2x.nativeFit() || hdAuto2x.exceedsScreen())
+        if (!hdAuto2x.spec().equals("720x1600@2") || !hdAuto2x.nativeFit()
+                || hdAuto2x.autoFit() != PhoneDisplay.AutoFit.NATIVE)
             throw new AssertionError(hdAuto2x.spec());
-        // No supported width fits 720p at 3x: preserve 3x quality, fall back to 320 pt, and flag exceedsScreen().
+        // No supported width fits 720p at 3x: preserve 3x quality, fall back to 320 pt (MIN_WIDTH).
         PhoneDisplay hdAuto3x = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 720, 1600);
         if (hdAuto3x.points != 320 || hdAuto3x.scale != 3 || !hdAuto3x.spec().equals("960x2136@3")
-                || hdAuto3x.nativeFit() || !hdAuto3x.exceedsScreen())
+                || hdAuto3x.nativeFit() || hdAuto3x.autoFit() != PhoneDisplay.AutoFit.MIN_WIDTH)
             throw new AssertionError(hdAuto3x.spec());
         // Auto width + Auto quality: 3x normally (360 pt on 1080p), 2x under Battery Saver (390 pt).
         PhoneDisplay autoBothNormal = new PhoneDisplay(PhoneDisplay.AUTO, PhoneDisplay.AUTO, false, 1080, 2340);
         if (autoBothNormal.quality != PhoneDisplay.AUTO || !autoBothNormal.spec().equals("1080x2340@3")
-                || !autoBothNormal.nativeFit())
+                || autoBothNormal.autoFit() != PhoneDisplay.AutoFit.NATIVE)
             throw new AssertionError(autoBothNormal.spec());
         PhoneDisplay autoBothSaver = new PhoneDisplay(PhoneDisplay.AUTO, PhoneDisplay.AUTO, true, 1080, 2340);
         if (autoBothSaver.quality != PhoneDisplay.AUTO || !autoBothSaver.spec().equals("780x1692@2")
-                || autoBothSaver.exceedsScreen())
+                || autoBothSaver.autoFit() != PhoneDisplay.AutoFit.FITS)
             throw new AssertionError(autoBothSaver.spec());
+        // Stock aspect-ratio fallback below 844/390 (e.g. 1080x2280): uses 390 pt neutral FALLBACK, not MIN_WIDTH.
+        PhoneDisplay shortAspectAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2280);
+        if (shortAspectAuto.points != 390 || !shortAspectAuto.standard()
+                || shortAspectAuto.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError(shortAspectAuto.spec() + " " + shortAspectAuto.autoFit());
+        // Tablet (1600x2400): 1170x2532 exceeds height 2400, so it is FALLBACK, not FITS.
         PhoneDisplay tabletAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1600, 2400);
-        if (!tabletAuto.standard() || tabletAuto.exceedsScreen()) throw new AssertionError(tabletAuto.spec());
+        if (!tabletAuto.standard() || tabletAuto.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError(tabletAuto.spec() + " " + tabletAuto.autoFit());
+        // Unknown panel dimensions (0x0): neutral FALLBACK.
+        PhoneDisplay unknownAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 0, 0);
+        if (!unknownAuto.standard() || unknownAuto.autoFit() != PhoneDisplay.AutoFit.FALLBACK)
+            throw new AssertionError(unknownAuto.spec() + " " + unknownAuto.autoFit());
         PhoneDisplay a56Stock = new PhoneDisplay(390, 3, false, 1080, 2340);
         if (!a56Stock.spec().equals("1170x2538@3") || a56Stock.nativeFit()) throw new AssertionError(a56Stock.spec());
         if (new PhoneDisplay(360, 3).nativeFit()) throw new AssertionError("no panel, no native fit");
