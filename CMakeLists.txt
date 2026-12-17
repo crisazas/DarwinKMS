@@ -26,6 +26,7 @@ add_executable(ikernel
   kernel/commpage.cpp
   kernel/counter.cpp
   kernel/path.cpp
+  kernel/device_id.cpp
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp

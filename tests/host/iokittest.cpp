@@ -33,6 +33,7 @@
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/device_id.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/iokit_package.h"
 #include "../../kernel/ipc.h"
@@ -2173,6 +2174,39 @@ int main() {
   iokit::set_serial("");
   checkStr("restored default IOPlatformSerialNumber",
            propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+
+  // With a persisted per-installation device-identity under /private/var, IOKit exposes
+  // its serial, MLB, and UUID, while --serial still takes precedence and clearing restores
+  // the installation's persisted serial (not the legacy fallback).
+  {
+    mkdir((std::string(root) + "/private").c_str(), 0755);
+    mkdir((std::string(root) + "/private/var").c_str(), 0755);
+    bool created = false;
+    device_id::init(&created);
+    expect("device_id active after init with /private/var", device_id::active() && created ? 1 : 0, 1);
+    iokit::set_serial("");
+    const std::string wantSerialXml = std::string("<string>") + device_id::serial() + "</string>";
+    const std::string wantUuidXml = std::string("<string>") + device_id::uuid_str() + "</string>";
+    const std::string wantMlbBytes = std::string(device_id::mlb()) + std::string("\0", 1);
+    checkStr("persisted IOPlatformSerialNumber on IOPlatformExpertDevice",
+             propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
+    checkStr("persisted IOPlatformUUID on IOPlatformExpertDevice",
+             propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+    checkStr("persisted IOPlatformUUID on AppleARMPE",
+             propXml(armNode, "IOPlatformUUID"), wantUuidXml);
+    checkStr("persisted mlb-serial-number on IOPlatformExpertDevice",
+             propBytes(pedNode, "mlb-serial-number"), wantMlbBytes);
+
+    iokit::set_serial("C02OVERRIDE797");
+    checkStr("override still wins over device-identity",
+             propXml(pedNode, "IOPlatformSerialNumber"), "<string>C02OVERRIDE797</string>");
+    checkStr("override preserves persisted IOPlatformUUID",
+             propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+    iokit::set_serial("");
+    checkStr("clearing override restores persisted serial",
+             propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
+    device_id::reset_for_test();
+  }
 
   // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.
   {

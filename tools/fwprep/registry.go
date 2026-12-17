@@ -375,6 +375,10 @@ func cameraServices(id *ids) []*regNode {
 }
 
 func buildRegistry(dt *dtNode, camera bool) *regNode {
+	return buildRegistryWithIdentity(dt, camera, nil)
+}
+
+func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *regNode {
 	id := &ids{0x100000100}
 	deviceFills, deviceAdded = nil, phoneAdded
 	m, _ := dt.prop("model")
@@ -384,6 +388,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, padAdded()
+	}
+	if devID != nil {
+		deviceFills = applyIdentityFills(deviceFills, devID)
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
@@ -536,10 +543,19 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if c, ok := dt.prop("compatible"); ok && len(c) > 1 {
 		compatible, board = c, cstr(c)
 	}
+	platformSerial := cstr(fills["serial-number"])
+	if s, ok := deviceFills["serial-number"]; ok {
+		platformSerial = cstr(s)
+	}
+	platformUUID := "6B0E3C9A-1D27-4F2A-9C11-D27A00000001"
+	if devID != nil {
+		platformSerial = devID.Serial
+		platformUUID = devID.UUID
+	}
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
+		props: vDict{{"IOPlatformSerialNumber", vStr(platformSerial)},
+			{"IOPlatformUUID", vStr(platformUUID)},
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
@@ -834,7 +850,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		if regOK && string(stamp) == stampFor(dt) {
 			return false, nil
 		}
-		return true, writeRegistry(dir, dt, nil)
+		return true, writeRegistry(root, dir, dt, nil)
 	}
 	if regOK && err == nil && string(stamp) == registryVersion {
 		return false, nil
@@ -867,10 +883,10 @@ func installRegistry(root, tree string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return writeRegistry(dir, dt, raw)
+	return writeRegistry(root, dir, dt, raw)
 }
 
-func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
+func writeRegistry(root, dir string, dt *dtNode, keepTree []byte) error {
 	if keepTree != nil {
 		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
 			return err
@@ -879,11 +895,12 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
+	devID, _ := loadDeviceIdentity(root)
 	var reg *regNode
 	if isMacTree(dt) {
-		reg = buildMacRegistry(dt)
+		reg = buildMacRegistryWithIdentity(dt, devID)
 	} else {
-		reg = buildRegistry(dt, false)
+		reg = buildRegistryWithIdentity(dt, false, devID)
 	}
 	return writeRegistryAndStamp(dir, nodeValue(reg), stampFor(dt))
 }

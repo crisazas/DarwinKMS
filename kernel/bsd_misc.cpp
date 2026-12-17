@@ -16,6 +16,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "device_id.h"
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
@@ -792,9 +793,15 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_gethostuuid: {
       // (uuid_t, timespec*): the platform UUID (IOPlatformUUID)
-      static const uint8_t kUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A,
-                                        0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01};
-      memcpy(gp<uint8_t>(a[0]), kUuid, 16);
+      if (device_id::active()) {
+        memcpy(gp<uint8_t>(a[0]), device_id::uuid_bytes(), 16);
+      } else if (identity::mac()) {
+        static constexpr uint8_t kMacUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0xDA, 0xC0, 0x4F, 0x2A,
+                                                 0x9C, 0x11, 0xDA, 0xC0, 0x00, 0x00, 0x00, 0x01};
+        memcpy(gp<uint8_t>(a[0]), kMacUuid, 16);
+      } else {
+        memcpy(gp<uint8_t>(a[0]), device_id::uuid_bytes(), 16);
+      }
       *out = Sys::ok();
       return true;
     }

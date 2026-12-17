@@ -19,6 +19,7 @@
 #include "battery.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "device_id.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -227,6 +228,16 @@ int main(int argc, char** argv) {
   // envelopes remain readable without authentication for pre-existing Data volumes.
   if (!aks::init_master_key(path::root(), scratch)) {
     logf("ikernel: cannot initialize AppleKeyStore master key beside %s (errno %d)", path::root(), errno);
+  }
+  // Load or generate the installation's persistent device identity once before the first fork
+  // so IOKit, gethostuuid(), and network interfaces all agree.
+  bool device_id_created = false;
+  device_id::init(&device_id_created);
+  if (device_id_created && !scratch) {
+    const std::string cache = std::string(root) +
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
+        "/Library/Caches/com.apple.MobileGestalt.plist";
+    unlink(cache.c_str());
   }
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
