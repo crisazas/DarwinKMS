@@ -47,8 +47,10 @@ final class PhoneDisplay {
     /**
      * Picks the largest stock-or-smaller width (<= 390 pt) whose rendered pixels fit within the
      * host panel's short side so iOS does not supersample above the physical screen (e.g. 360 pt
-     * -> 1080x2340@3 on 1080p phones instead of 1170x2538@3). Falls back to 390 pt when panel
-     * dimensions are unknown or non-phone aspect (tablets / foldables).
+     * -> 1080x2340@3 on 1080p phones instead of 1170x2538@3). When no supported width fits at the
+     * selected scale (e.g. 720p at 3x), falls back to the smallest supported width (320 pt) while
+     * preserving the caller's quality choice; {@link #exceedsScreen()} identifies that fallback.
+     * Falls back to 390 pt when panel dimensions are unknown or non-phone aspect (tablets / foldables).
      */
     static int autoPoints(int shortSide, int longSide, int scale) {
         if (shortSide <= 0 || longSide <= 0 || scale <= 0) return 390;
@@ -98,5 +100,8 @@ final class PhoneDisplay {
 
     /** Whether the iPhone's resolution is the host panel's, in portrait (the view may still scale it). */
     boolean nativeFit() { return shortSide > 0 && width == shortSide && height == longSide; }
+
+    /** Whether the rendered width exceeds the host panel's short side (no supported width fits at this scale). */
+    boolean exceedsScreen() { return shortSide > 0 && width > shortSide; }
     String mode() { return width + "x" + height; }
 }

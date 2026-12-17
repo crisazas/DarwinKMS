@@ -37,17 +37,31 @@ public final class PhoneDisplayTest {
         if (!a56.spec().equals("1080x2340@3") || !a56.nativeFit()) throw new AssertionError(a56.spec());
         PhoneDisplay a56Auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2340);
         if (a56Auto.requestedWidth != PhoneDisplay.AUTO || !a56Auto.spec().equals("1080x2340@3")
-                || !a56Auto.nativeFit()) throw new AssertionError(a56Auto.spec());
+                || !a56Auto.nativeFit() || a56Auto.exceedsScreen()) throw new AssertionError(a56Auto.spec());
         PhoneDisplay fhd20x9Auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2400);
-        if (!fhd20x9Auto.spec().equals("1080x2400@3") || !fhd20x9Auto.nativeFit())
+        if (!fhd20x9Auto.spec().equals("1080x2400@3") || !fhd20x9Auto.nativeFit() || fhd20x9Auto.exceedsScreen())
             throw new AssertionError(fhd20x9Auto.spec());
         PhoneDisplay qhdAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1440, 3120);
-        if (!qhdAuto.spec().equals("1170x2538@3")) throw new AssertionError(qhdAuto.spec());
+        if (!qhdAuto.spec().equals("1170x2538@3") || qhdAuto.exceedsScreen()) throw new AssertionError(qhdAuto.spec());
         PhoneDisplay hdAuto2x = new PhoneDisplay(PhoneDisplay.AUTO, 2, false, 720, 1600);
-        if (!hdAuto2x.spec().equals("720x1600@2") || !hdAuto2x.nativeFit())
+        if (!hdAuto2x.spec().equals("720x1600@2") || !hdAuto2x.nativeFit() || hdAuto2x.exceedsScreen())
             throw new AssertionError(hdAuto2x.spec());
+        // No supported width fits 720p at 3x: preserve 3x quality, fall back to 320 pt, and flag exceedsScreen().
+        PhoneDisplay hdAuto3x = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 720, 1600);
+        if (hdAuto3x.points != 320 || hdAuto3x.scale != 3 || !hdAuto3x.spec().equals("960x2136@3")
+                || hdAuto3x.nativeFit() || !hdAuto3x.exceedsScreen())
+            throw new AssertionError(hdAuto3x.spec());
+        // Auto width + Auto quality: 3x normally (360 pt on 1080p), 2x under Battery Saver (390 pt).
+        PhoneDisplay autoBothNormal = new PhoneDisplay(PhoneDisplay.AUTO, PhoneDisplay.AUTO, false, 1080, 2340);
+        if (autoBothNormal.quality != PhoneDisplay.AUTO || !autoBothNormal.spec().equals("1080x2340@3")
+                || !autoBothNormal.nativeFit())
+            throw new AssertionError(autoBothNormal.spec());
+        PhoneDisplay autoBothSaver = new PhoneDisplay(PhoneDisplay.AUTO, PhoneDisplay.AUTO, true, 1080, 2340);
+        if (autoBothSaver.quality != PhoneDisplay.AUTO || !autoBothSaver.spec().equals("780x1692@2")
+                || autoBothSaver.exceedsScreen())
+            throw new AssertionError(autoBothSaver.spec());
         PhoneDisplay tabletAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1600, 2400);
-        if (!tabletAuto.standard()) throw new AssertionError(tabletAuto.spec());
+        if (!tabletAuto.standard() || tabletAuto.exceedsScreen()) throw new AssertionError(tabletAuto.spec());
         PhoneDisplay a56Stock = new PhoneDisplay(390, 3, false, 1080, 2340);
         if (!a56Stock.spec().equals("1170x2538@3") || a56Stock.nativeFit()) throw new AssertionError(a56Stock.spec());
         if (new PhoneDisplay(360, 3).nativeFit()) throw new AssertionError("no panel, no native fit");

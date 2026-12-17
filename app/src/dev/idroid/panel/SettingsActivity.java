@@ -2145,9 +2145,15 @@ public final class SettingsActivity extends Activity {
     /** A width in points, or Auto (fit to this screen's real resolution without supersampling). */
     private String pointsLabel(int requested, PhoneDisplay current) {
         if (requested == PhoneDisplay.AUTO) {
+            if (Gpu.cpuChosen(this)) {
+                PhoneDisplay cpuFit = Device.phoneDisplay(this, PhoneDisplay.AUTO, 2);
+                return getString(R.string.phone_points_auto_cpu, cpuFit.points, cpuFit.mode());
+            }
             PhoneDisplay fit = Device.phoneDisplay(this, PhoneDisplay.AUTO, current.quality);
-            return getString(fit.nativeFit() ? R.string.phone_points_auto_native : R.string.phone_points_auto,
-                    fit.points, fit.mode());
+            int res = fit.nativeFit() ? R.string.phone_points_auto_native
+                    : fit.exceedsScreen() ? R.string.phone_points_auto_min
+                    : R.string.phone_points_auto;
+            return getString(res, fit.points, fit.mode(), fit.scale);
         }
         return getString(Device.phoneDisplay(this, requested, 3).nativeFit()
                 ? R.string.phone_points_native : R.string.phone_points, requested);
