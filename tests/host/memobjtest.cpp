@@ -1300,22 +1300,37 @@ int main() {
   // Sub-page private file tail coalescing preserves 16 KiB guest page boundaries in VM queries.
   {
     const uint64_t base = 0x32d678000ull;
-    // Case 1: 8 KiB file mapped 32 KiB -> split into [0,8K) + [8K,16K) anon + [16K,32K) file.
+    // Case 1: 8 KiB file mapped 32 KiB -> split into [0,8K) + [8K,16K) anon + [16K,32K) same file.
     std::vector<memobj::Region> split3 = {
-        {base, base + 0x2000, 0, PROT_READ, false},
-        {base + 0x2000, base + 0x4000, 0, PROT_READ, false},
-        {base + 0x4000, base + 0x8000, 0x4000, PROT_READ, false},
+        {base, base + 0x2000, 0, PROT_READ, false, 1, 100},
+        {base + 0x2000, base + 0x4000, 0, PROT_READ, false, 0, 0},
+        {base + 0x4000, base + 0x8000, 0x4000, PROT_READ, false, 1, 100},
     };
     memobj::coalesce_subpage_tails(split3);
     check(split3.size() == 1 && split3[0].lo == base && split3[0].hi == base + 0x8000 &&
               split3[0].offset == 0 && split3[0].prot == PROT_READ && !split3[0].shared,
           "coalesce_subpage_tails: 3-VMA split rejoins into one 32 KiB region with offset 0");
 
-    // Case 2: 8 KiB file with a separate anonymous guard page at +16 KiB that Linux merged with
+    // Case 2: adjacent distinct files A (8 KiB mapped 16 KiB) and B (24 KiB mapped at offset 16 KiB)
+    // with matching protection and contiguous offset must NOT merge across different inodes.
+    std::vector<memobj::Region> distinct_files = {
+        {base, base + 0x2000, 0, PROT_READ, false, 1, 100},
+        {base + 0x2000, base + 0x4000, 0, PROT_READ, false, 0, 0},
+        {base + 0x4000, base + 0x6000, 0x4000, PROT_READ, false, 1, 200},
+        {base + 0x6000, base + 0x8000, 0, PROT_READ, false, 0, 0},
+    };
+    memobj::coalesce_subpage_tails(distinct_files);
+    check(distinct_files.size() == 2 && distinct_files[0].lo == base &&
+              distinct_files[0].hi == base + 0x4000 && distinct_files[0].inode == 100 &&
+              distinct_files[1].lo == base + 0x4000 && distinct_files[1].hi == base + 0x8000 &&
+              distinct_files[1].offset == 0x4000 && distinct_files[1].inode == 200,
+          "coalesce_subpage_tails: distinct adjacent files stay separate guest-aligned regions");
+
+    // Case 3: 8 KiB file with a separate anonymous guard page at +16 KiB that Linux merged with
     // the [8K,16K) anonymous tail into [8K,32K).
     std::vector<memobj::Region> merged_guard = {
-        {base, base + 0x2000, 0x8000, PROT_READ, false},
-        {base + 0x2000, base + 0x8000, 0, PROT_READ, false},
+        {base, base + 0x2000, 0x8000, PROT_READ, false, 1, 100},
+        {base + 0x2000, base + 0x8000, 0, PROT_READ, false, 0, 0},
     };
     memobj::coalesce_subpage_tails(merged_guard);
     check(merged_guard.size() == 2 && merged_guard[0].lo == base &&
@@ -1324,7 +1339,8 @@ int main() {
               merged_guard[1].offset == 0,
           "coalesce_subpage_tails: preserves 16 KiB boundary when tail merges with guard page");
 
-    // Case 3: live 4 KiB host mapping queried via memobj::region() returns guest-aligned region.
+    // Case 4: live 4 KiB host mapping queried via memobj::region() and cross-task region_from_maps_fd()
+    // returns identical guest-aligned regions regardless of query order (+16 KiB first vs base first).
     const long hpage_raw = sysconf(_SC_PAGESIZE);
     const uint64_t host_page = hpage_raw > 0 ? static_cast<uint64_t>(hpage_raw) : 4096ull;
     if (host_page < vm::kPage) {
@@ -1352,13 +1368,35 @@ int main() {
                         static_cast<size_t>(tail.hi - tail.lo), PROT_READ,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         check(ov == reinterpret_cast<void*>(va + tail.lo), "region tail: installed zero tail");
+
+        // Query +16 KiB FIRST after bumping maps_gen (exercises point-query consistency).
         memobj::bump_maps_gen();
+        memobj::Region r_hi_first{};
+        check(memobj::region(va + vm::kPage, &r_hi_first) && r_hi_first.lo == va &&
+                  r_hi_first.hi == va + map_len && r_hi_first.offset == 0,
+              "region tail: querying +16 KiB first returns full 32 KiB region with offset 0");
+
+        // Query base and mid-tail next.
         memobj::Region r0{}, r1{};
         check(memobj::region(va, &r0) && r0.lo == va && r0.hi == va + map_len && r0.offset == 0,
               "region tail: query at base reports contiguous 32 KiB guest region");
         check(memobj::region(va + 0x2000, &r1) && r1.lo == va && r1.hi == va + map_len &&
                   r1.offset == 0,
               "region tail: query inside sub-page tail reports parent 32 KiB guest region");
+
+        // Cross-task helper region_from_maps_fd() reports identical guest-aligned boundaries.
+        int mfd0 = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        int mfd1 = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        memobj::Region x0{}, x1{};
+        check(mfd0 >= 0 && memobj::region_from_maps_fd(mfd0, va, &x0) && x0.lo == va &&
+                  x0.hi == va + map_len && x0.offset == 0,
+              "region tail: cross-task query at base reports 32 KiB guest region");
+        check(mfd1 >= 0 && memobj::region_from_maps_fd(mfd1, va + vm::kPage, &x1) && x1.lo == va &&
+                  x1.hi == va + map_len && x1.offset == 0,
+              "region tail: cross-task query at +16 KiB reports 32 KiB guest region");
+        if (mfd0 >= 0) close(mfd0);
+        if (mfd1 >= 0) close(mfd1);
+
         vm::release(va, map_len);
         memobj::bump_maps_gen();
         close(fd);

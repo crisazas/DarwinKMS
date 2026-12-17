@@ -1028,6 +1028,99 @@ void init() { ensure_table(); }
 
 namespace {
 
+// Point-queries an open `/proc/*/maps` fd via PROCMAP_QUERY for the first non-PROT_NONE VMA in
+// [glo, ghi) ending above `start`. Sets `*need_snapshot = true` if the VMA has sub-page boundaries
+// or immediately follows a sub-page-split VMA of the same file (so the caller falls through to
+// full-snapshot coalescing and returns order-independent guest-aligned regions).
+bool try_procmap_point(int fd, uint64_t start, uint64_t glo, uint64_t ghi, Region* out,
+                       bool* found, bool* need_snapshot) {
+  *found = false;
+  *need_snapshot = false;
+  if (!procmap_query_enabled().load(std::memory_order_relaxed)) return false;
+  uint64_t cur = start;
+  for (;;) {
+    struct procmap_query q{};
+    q.size = sizeof(q);
+    q.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+    q.query_addr = cur;
+    int r;
+    do {
+      r = ioctl(fd, PROCMAP_QUERY, &q);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+      if (errno == ENOENT) return true;
+      if (errno == ENOTTY || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL ||
+          errno == EACCES || errno == EPERM) {
+        procmap_query_enabled().store(false, std::memory_order_relaxed);
+      }
+      return false;
+    }
+    if (q.vma_start >= ghi) return true;
+    const int prot = ((q.vma_flags & PROCMAP_QUERY_VMA_READABLE) ? PROT_READ : 0) |
+                     ((q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) ? PROT_WRITE : 0) |
+                     ((q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) ? PROT_EXEC : 0);
+    if (prot == 0) {
+      if (q.vma_end <= cur) return true;
+      cur = q.vma_end;
+      continue;
+    }
+    const uint64_t clo = q.vma_start < glo ? glo : q.vma_start;
+    const uint64_t hi = q.vma_end;
+    const bool shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+    const uint64_t dev = (static_cast<uint64_t>(q.dev_major) << 32) | q.dev_minor;
+    const uint64_t inode = q.inode;
+    if (((clo | hi) & (vm::kPage - 1)) != 0) {
+      *need_snapshot = true;
+      return true;
+    }
+    // Check if an aligned private file VMA with offset >= 16 KiB continues a preceding
+    // sub-page-split VMA of the exact same file (file + anonymous tail + file remainder).
+    if (!shared && inode != 0 && q.vma_offset >= vm::kPage && clo >= glo + vm::kPage) {
+      struct procmap_query prev{};
+      prev.size = sizeof(prev);
+      prev.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+      prev.query_addr = clo - vm::kPage;
+      int pr;
+      do {
+        pr = ioctl(fd, PROCMAP_QUERY, &prev);
+      } while (pr < 0 && errno == EINTR);
+      if (pr == 0) {
+        const uint64_t pdev = (static_cast<uint64_t>(prev.dev_major) << 32) | prev.dev_minor;
+        if ((prev.vma_end & (vm::kPage - 1)) != 0 && prev.inode == inode && pdev == dev) {
+          *need_snapshot = true;
+          return true;
+        }
+      }
+    }
+    *out = {clo, hi, q.vma_offset, prot, shared, dev, inode};
+    *found = true;
+    return true;
+  }
+}
+
+bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, std::vector<Region>* regs) {
+  regs->clear();
+  MapsReader reader(0, glo, ghi);
+  char* chunk = maps_scratch().chunk;
+  constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
+  bool done = false;
+  while (!done) {
+    const ssize_t got = read(fd, chunk, kChunkCap);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      regs->clear();
+      return false;
+    }
+    if (got == 0) break;
+    done = reader.take_all(chunk, static_cast<size_t>(got),
+                           [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                             regs->push_back({lo, hi, off, prot, shared, reader.dev, reader.inode});
+                           });
+  }
+  coalesce_subpage_tails(*regs);
+  return true;
+}
+
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
 // reservation counts as unmapped). Uses Linux 6.11+ PROCMAP_QUERY for point probes so single
 // queries after mmap/mprotect do not serialize the whole /proc/self/maps, and falls back to
@@ -1062,56 +1155,21 @@ bool host_region(uint64_t at, Region* out) {
         snap.single_probes = 1;
       }
       if (snap.single_probes <= 4) {
-        bool found = false;
-        bool subpage = false;
+        bool found = false, need_snapshot = false;
         const uint64_t start = at > glo ? at : glo;
-        if (try_procmap_query(
-                fd, start,
-                [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, const char*) {
-                  if (lo >= ghi) return false;
-                  if (prot == 0) return true;
-                  const uint64_t clo = lo < glo ? glo : lo;
-                  if (((clo | hi) & (vm::kPage - 1)) != 0) {
-                    subpage = true;
-                    return false;
-                  }
-                  *out = {clo, hi, off, logical_prot(clo, prot), shared};
-                  found = true;
-                  return false;
-                },
-                0, /*need_name=*/false) &&
-            !subpage) {
+        if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
           close(fd);
+          if (found) out->prot = logical_prot(out->lo, out->prot);
           return found;
         }
       }
     }
-    snap.regs.clear();
-    MapsReader reader(0, glo, ghi);
-    char* chunk = maps_scratch().chunk;
-    constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
-    bool done = false;
-    bool read_err = false;
-    while (!done) {
-      const ssize_t got = read(fd, chunk, kChunkCap);
-      if (got < 0) {
-        if (errno == EINTR) continue;
-        read_err = true;
-        break;
-      }
-      if (got == 0) break;
-      done = reader.take_all(chunk, static_cast<size_t>(got),
-                             [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
-                               snap.regs.push_back({lo, hi, off, prot, shared});
-                             });
-    }
+    const bool ok = read_maps_snapshot(fd, glo, ghi, &snap.regs);
     close(fd);
-    if (read_err) {
+    if (!ok) {
       snap.gen = 0;
-      snap.regs.clear();
       return false;
     }
-    coalesce_subpage_tails(snap.regs);
     snap.gen = gen;
     snap.ghi = ghi;
     snap.pid = pid;
@@ -1120,7 +1178,7 @@ bool host_region(uint64_t at, Region* out) {
   auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
                              [](uint64_t addr, const Region& r) { return addr < r.hi; });
   if (it == snap.regs.end()) return false;
-  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
+  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared, it->dev, it->inode};
   return true;
 }
 
@@ -1139,19 +1197,20 @@ void coalesce_subpage_tails(std::vector<Region>& regs) {
   size_t out = 0;
   for (size_t i = 0; i < regs.size(); ++i) {
     Region cur = regs[i];
-    if (!cur.shared && (cur.hi & (vm::kPage - 1)) != 0 && i + 1 < regs.size()) {
+    if (!cur.shared && cur.inode != 0 && (cur.hi & (vm::kPage - 1)) != 0 && i + 1 < regs.size()) {
       const uint64_t g_end = vm::round_up(cur.hi);
       Region& tail = regs[i + 1];
-      if (!tail.shared && tail.lo == cur.hi && tail.offset == 0 && tail.prot == cur.prot &&
-          tail.hi >= g_end) {
+      if (!tail.shared && tail.inode == 0 && tail.lo == cur.hi && tail.offset == 0 &&
+          tail.prot == cur.prot && tail.hi >= g_end) {
         cur.hi = g_end;
         if (tail.hi == g_end) {
           ++i;
           // If the original private file mapping continued past the guest page (len > guest_end),
-          // rejoin its contiguous file-backed remainder as one logical region.
+          // rejoin its contiguous remainder only when it belongs to the exact same backing file.
           if (i + 1 < regs.size()) {
             const Region& rest = regs[i + 1];
-            if (!rest.shared && rest.lo == cur.hi && rest.prot == cur.prot &&
+            if (!rest.shared && rest.inode == cur.inode && rest.dev == cur.dev &&
+                rest.lo == cur.hi && rest.prot == cur.prot &&
                 rest.offset == cur.offset + (rest.lo - cur.lo)) {
               cur.hi = rest.hi;
               ++i;
@@ -1167,6 +1226,23 @@ void coalesce_subpage_tails(std::vector<Region>& regs) {
     regs[out++] = cur;
   }
   regs.resize(out);
+}
+
+bool region_from_maps_fd(int fd, uint64_t at, Region* out) {
+  const uint64_t glo = vm::kGuestLo;
+  const uint64_t ghi = vm::guest_hi();
+  const uint64_t start = at > glo ? at : glo;
+  bool found = false, need_snapshot = false;
+  if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
+    return found;
+  }
+  std::vector<Region> regs;
+  if (!read_maps_snapshot(fd, glo, ghi, &regs)) return false;
+  auto it = std::upper_bound(regs.begin(), regs.end(), at,
+                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
+  if (it == regs.end()) return false;
+  *out = *it;
+  return true;
 }
 
 bool region(uint64_t at, Region* out) {
