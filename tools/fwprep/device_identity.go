@@ -12,16 +12,20 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Per-installation hardware identity stored in the writable Data volume so every installation
 // gets its own clean-room serial, MLB serial, platform UUID, ECID, and locally administered
 // unicast MAC addresses that persist across app updates and registry rebuilds.
 const (
-	deviceIdentityRelPath = "private/var/db/idroid/device-identity"
-	serialFirstAlphabet   = "CDFGHJKMNP"
-	serialAlphabet        = "0123456789ACDEFGHJKLMNPQRTUVWXYZ"
+	deviceIdentityRelPath     = "private/var/db/idroid/device-identity"
+	deviceIdentityLockRelPath = "private/var/db/idroid/.device-identity.lock"
+	serialFirstAlphabet       = "CDFGHJKMNP"
+	serialAlphabet            = "0123456789ACDEFGHJKLMNPQRTUVWXYZ"
 )
+
+var errMalformedDeviceIdentity = errors.New("malformed device identity")
 
 type deviceIdentity struct {
 	Serial  string
@@ -246,65 +250,66 @@ func parseDeviceIdentity(raw []byte) (*deviceIdentity, error) {
 		case "serial":
 			up := strings.ToUpper(v)
 			if !isValidCode(up, 1, 32) {
-				return nil, fmt.Errorf("invalid serial %q", v)
+				return nil, fmt.Errorf("%w: invalid serial %q", errMalformedDeviceIdentity, v)
 			}
 			id.Serial = up
 			seenSerial = true
 		case "mlb":
 			up := strings.ToUpper(v)
 			if !isValidCode(up, 1, 32) {
-				return nil, fmt.Errorf("invalid mlb %q", v)
+				return nil, fmt.Errorf("%w: invalid mlb %q", errMalformedDeviceIdentity, v)
 			}
 			id.MLB = up
 			seenMLB = true
 		case "uuid":
 			norm, ok := normalizeUUID(v)
 			if !ok {
-				return nil, fmt.Errorf("invalid uuid %q", v)
+				return nil, fmt.Errorf("%w: invalid uuid %q", errMalformedDeviceIdentity, v)
 			}
 			id.UUID = norm
 			seenUUID = true
 		case "ecid":
 			if len(v) == 0 || len(v) > 16 {
-				return nil, fmt.Errorf("invalid ecid %q", v)
+				return nil, fmt.Errorf("%w: invalid ecid %q", errMalformedDeviceIdentity, v)
 			}
 			ecid, err := strconv.ParseUint(v, 16, 64)
 			if err != nil || ecid == 0 {
-				return nil, fmt.Errorf("invalid ecid %q", v)
+				return nil, fmt.Errorf("%w: invalid ecid %q", errMalformedDeviceIdentity, v)
 			}
 			id.ECID = ecid
 			seenECID = true
 		case "mac_wifi":
 			m, ok := parseMAC(v)
 			if !ok {
-				return nil, fmt.Errorf("invalid mac_wifi %q", v)
+				return nil, fmt.Errorf("%w: invalid mac_wifi %q", errMalformedDeviceIdentity, v)
 			}
 			id.MacWifi = m
 			seenWifi = true
 		case "mac_bt":
 			m, ok := parseMAC(v)
 			if !ok {
-				return nil, fmt.Errorf("invalid mac_bt %q", v)
+				return nil, fmt.Errorf("%w: invalid mac_bt %q", errMalformedDeviceIdentity, v)
 			}
 			id.MacBT = m
 			seenBT = true
 		case "mac_eth":
 			m, ok := parseMAC(v)
 			if !ok {
-				return nil, fmt.Errorf("invalid mac_eth %q", v)
+				return nil, fmt.Errorf("%w: invalid mac_eth %q", errMalformedDeviceIdentity, v)
 			}
 			id.MacEth = m
 			seenEth = true
 		}
 	}
 	if !seenSerial || !seenMLB || !seenUUID || !seenECID || !seenWifi || !seenBT || !seenEth {
-		return nil, errors.New("incomplete device identity")
+		return nil, fmt.Errorf("%w: incomplete device identity", errMalformedDeviceIdentity)
 	}
 	return &id, nil
 }
 
 // loadDeviceIdentity reads the persisted per-installation identity from root, returning
-// (nil, nil) if none has been created yet.
+// (nil, nil) if none has been created yet. Filesystem/permission errors are returned as-is;
+// corrupt content errors wrap errMalformedDeviceIdentity.
 func loadDeviceIdentity(root string) (*deviceIdentity, error) {
 	if root == "" {
 		return nil, nil
@@ -319,18 +324,50 @@ func loadDeviceIdentity(root string) (*deviceIdentity, error) {
 	return parseDeviceIdentity(raw)
 }
 
+func flockExclusive(fd int) error {
+	for {
+		err := syscall.Flock(fd, syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
+
 // ensureDeviceIdentity returns the installation's persisted identity under root, creating and
-// atomically persisting a fresh random one if missing or invalid.
+// atomically persisting a fresh random one if absent or confirmed malformed. Filesystem read
+// errors preserve any existing file and fail cleanly; concurrent first initializers serialize
+// through a lock file and reload the winning identity.
 func ensureDeviceIdentity(root string) (*deviceIdentity, error) {
 	if id, err := loadDeviceIdentity(root); err == nil && id != nil {
 		return id, nil
+	} else if err != nil && !errors.Is(err, errMalformedDeviceIdentity) {
+		return nil, err
 	}
-	id, err := generateDeviceIdentity()
+
+	dst := filepath.Join(root, deviceIdentityRelPath)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(root, deviceIdentityLockRelPath)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	dst := filepath.Join(root, deviceIdentityRelPath)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	defer lockFile.Close()
+	if err := flockExclusive(int(lockFile.Fd())); err != nil {
+		return nil, err
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	// Re-check under the lock so concurrent callers reload the winning identity.
+	if id, err := loadDeviceIdentity(root); err == nil && id != nil {
+		return id, nil
+	} else if err != nil && !errors.Is(err, errMalformedDeviceIdentity) {
+		return nil, err
+	}
+
+	id, err := generateDeviceIdentity()
+	if err != nil {
 		return nil, err
 	}
 	if err := writeFileAtomic(dst, id.marshal()); err != nil {

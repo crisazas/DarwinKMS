@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -895,7 +896,10 @@ func writeRegistry(root, dir string, dt *dtNode, keepTree []byte) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
-	devID, _ := loadDeviceIdentity(root)
+	devID, err := loadDeviceIdentity(root)
+	if err != nil && !errors.Is(err, errMalformedDeviceIdentity) {
+		return fmt.Errorf("device identity: %w", err)
+	}
 	var reg *regNode
 	if isMacTree(dt) {
 		reg = buildMacRegistryWithIdentity(dt, devID)

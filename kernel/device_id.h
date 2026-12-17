@@ -24,10 +24,17 @@ struct Data {
 };
 
 // Loads <root>/private/var/db/idroid/device-identity, generating and atomically persisting
-// a fresh clean-room identity if absent (only when <root>/private/var exists). Also
-// generates a fresh per-boot kern.bootsessionuuid. Call once at startup before the first
-// fork. Sets *created = true if a brand-new identity file was written on this call.
+// a fresh clean-room identity if absent or confirmed malformed (only when <root>/private/var
+// exists). Filesystem read/write failures preserve any existing file and keep the legacy
+// fallback inactive rather than activating an unpersisted temporary identity. Also generates
+// a fresh per-boot kern.bootsessionuuid. Call once at startup before the first fork.
 void init(bool* created = nullptr);
+
+// Invalidates MobileGestalt's on-disk cache when the active persisted identity differs from
+// the last identity applied to a normal boot (tracked beside root in device-identity.applied).
+// Records the marker only after cache removal succeeds or the cache does not exist.
+// Returns true if the marker was updated.
+bool sync_mobilegestalt_cache(const char* root);
 
 // Resets in-process cached state (for host unit tests that switch path::set_root).
 void reset_for_test();

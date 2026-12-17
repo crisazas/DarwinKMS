@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -213,5 +214,80 @@ func TestInstallRegistryUsesPersistedIdentity(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte(devID.UUID)) {
 		t.Errorf("registry.bin missing persisted UUID %q", devID.UUID)
+	}
+}
+
+func TestDeviceIdentityPreservesUnreadableFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 0000")
+	}
+	root := t.TempDir()
+	orig, err := ensureDeviceIdentity(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, deviceIdentityRelPath)
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0o644)
+
+	if _, err := ensureDeviceIdentity(root); err == nil {
+		t.Fatal("ensureDeviceIdentity succeeded on unreadable file")
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := ensureDeviceIdentity(root)
+	if err != nil {
+		t.Fatalf("reload after restoring permissions: %v", err)
+	}
+	if *after != *orig {
+		t.Fatalf("unreadable identity was replaced: got %+v want %+v", *after, *orig)
+	}
+}
+
+func TestDeviceIdentityRecoversMalformedFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, deviceIdentityRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("serial=BROKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, err := ensureDeviceIdentity(root)
+	if err != nil {
+		t.Fatalf("ensureDeviceIdentity on malformed file: %v", err)
+	}
+	if len(id.Serial) != 12 || len(id.UUID) != 36 {
+		t.Fatalf("unexpected regenerated identity: %+v", *id)
+	}
+}
+
+func TestDeviceIdentityConcurrentInit(t *testing.T) {
+	root := t.TempDir()
+	const workers = 8
+	results := make([]*deviceIdentity, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = ensureDeviceIdentity(root)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if *results[i] != *results[0] {
+			t.Fatalf("worker %d diverged: got %+v want %+v", i, *results[i], *results[0])
+		}
 	}
 }

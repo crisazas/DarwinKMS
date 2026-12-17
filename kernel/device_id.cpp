@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,13 +13,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
+#include "log.h"
 #include "path.h"
 
 namespace idroid::device_id {
 namespace {
 
 constexpr char kRelPath[] = "/private/var/db/idroid/device-identity";
+constexpr char kLockRelPath[] = "/private/var/db/idroid/.device-identity.lock";
 constexpr char kSerialFirst[] = "CDFGHJKMNP";
 constexpr char kSerialChars[] = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
 
@@ -198,20 +202,27 @@ bool write_file_atomic(const char* dst, const char* data, size_t len) {
     ssize_t w = write(fd, data + off, len - off);
     if (w < 0) {
       if (errno == EINTR) continue;
+      int err = errno;
       close(fd);
       unlink(tmp);
+      errno = err;
       return false;
     }
     off += static_cast<size_t>(w);
   }
   bool synced = (fsync(fd) == 0);
+  int sync_err = synced ? 0 : errno;
   bool closed = (close(fd) == 0);
+  int close_err = closed ? 0 : errno;
   if (!synced || !closed) {
     unlink(tmp);
+    errno = !synced ? sync_err : close_err;
     return false;
   }
   if (rename(tmp, dst) != 0) {
+    int err = errno;
     unlink(tmp);
+    errno = err;
     return false;
   }
   return true;
@@ -346,6 +357,55 @@ bool parse(const char* text, size_t len, Data* out) {
   return true;
 }
 
+enum class LoadStatus { kOk, kNotFound, kMalformed, kIoError };
+
+LoadStatus load_file(const char* file_path, Data* out) {
+  int fd = open(file_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT ? LoadStatus::kNotFound : LoadStatus::kIoError;
+  char buf[4096];
+  size_t total = 0;
+  for (;;) {
+    if (total == sizeof buf) {
+      close(fd);
+      return LoadStatus::kMalformed;
+    }
+    ssize_t n = read(fd, buf + total, sizeof buf - total);
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    int err = errno;
+    close(fd);
+    errno = err;
+    return LoadStatus::kIoError;
+  }
+  close(fd);
+  if (total == 0 || !parse(buf, total, out)) return LoadStatus::kMalformed;
+  return LoadStatus::kOk;
+}
+
+int acquire_lock(const char* lock_path) {
+  int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  if (fd < 0) return -1;
+  (void)fchmod(fd, 0644);
+  while (flock(fd, LOCK_EX) != 0) {
+    if (errno == EINTR) continue;
+    int err = errno;
+    close(fd);
+    errno = err;
+    return -1;
+  }
+  return fd;
+}
+
+void release_lock(int fd) {
+  if (fd < 0) return;
+  (void)flock(fd, LOCK_UN);
+  close(fd);
+}
+
 void init(bool* created) {
   if (created) *created = false;
   g_active = false;
@@ -356,49 +416,105 @@ void init(bool* created) {
   ensure_boot_uuid();
 
   char hp[path::kMax];
-  if (path::resolve(kRelPath, true, hp) == 0) {
-    int fd = open(hp, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      char buf[1024];
-      ssize_t n = read(fd, buf, sizeof buf - 1);
-      close(fd);
-      if (n > 0 && parse(buf, static_cast<size_t>(n), &g_data)) {
-        g_active = true;
-        ensure_xart_gigalocker(g_data.uuid_str);
-        return;
-      }
-    }
+  if (path::resolve(kRelPath, true, hp) != 0) return;
+
+  Data loaded{};
+  LoadStatus st = load_file(hp, &loaded);
+  if (st == LoadStatus::kOk) {
+    g_data = loaded;
+    g_active = true;
+    ensure_xart_gigalocker(g_data.uuid_str);
+    return;
+  }
+  if (st == LoadStatus::kIoError) {
+    logf("ikernel: cannot read device identity at %s (errno %d); preserving file", hp, errno);
+    return;
   }
 
   // Only create a persisted identity when the root actually has a Data volume (/private/var).
   // Synthetic test roots (e.g. iokittest) without /private/var keep their registry defaults.
   char var_dir[path::kMax];
   if (path::resolve("/private/var", true, var_dir) != 0) return;
-  struct stat st;
-  if (stat(var_dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
-
-  Data fresh{};
-  if (!generate(&fresh)) return;
+  struct stat vst;
+  if (stat(var_dir, &vst) != 0 || !S_ISDIR(vst.st_mode)) return;
 
   char db_dir[path::kMax];
   char idroid_dir[path::kMax];
-  if (path::resolve("/private/var/db", true, db_dir) == 0 &&
-      path::resolve("/private/var/db/idroid", true, idroid_dir) == 0 &&
-      path::resolve(kRelPath, true, hp) == 0 &&
-      ensure_dir(db_dir) && ensure_dir(idroid_dir)) {
-    char text[512];
-    if (format(fresh, text, sizeof text) && write_file_atomic(hp, text, strlen(text))) {
-      g_data = fresh;
-      g_active = true;
-      ensure_xart_gigalocker(g_data.uuid_str);
-      if (created) *created = true;
-      return;
-    }
+  char lock_path[path::kMax];
+  if (path::resolve("/private/var/db", true, db_dir) != 0 ||
+      path::resolve("/private/var/db/idroid", true, idroid_dir) != 0 ||
+      path::resolve(kLockRelPath, true, lock_path) != 0 ||
+      !ensure_dir(db_dir) || !ensure_dir(idroid_dir)) {
+    logf("ikernel: cannot prepare device identity directory under %s; keeping legacy identity", var_dir);
+    return;
   }
 
-  // Even on a read-only /private/var, keep the generated identity consistent for this boot.
+  int lock_fd = acquire_lock(lock_path);
+  if (lock_fd < 0) {
+    logf("ikernel: cannot lock %s (errno %d); keeping legacy identity", lock_path, errno);
+    return;
+  }
+
+  // Re-check under the lock so concurrent initializers reload the winning identity and
+  // transient read failures never overwrite an existing file.
+  st = load_file(hp, &loaded);
+  if (st == LoadStatus::kOk) {
+    release_lock(lock_fd);
+    g_data = loaded;
+    g_active = true;
+    ensure_xart_gigalocker(g_data.uuid_str);
+    return;
+  }
+  if (st == LoadStatus::kIoError) {
+    int err = errno;
+    release_lock(lock_fd);
+    logf("ikernel: cannot read device identity at %s under lock (errno %d); preserving file", hp, err);
+    return;
+  }
+
+  Data fresh{};
+  char text[512];
+  if (!generate(&fresh) || !format(fresh, text, sizeof text) ||
+      !write_file_atomic(hp, text, strlen(text))) {
+    int err = errno;
+    release_lock(lock_fd);
+    logf("ikernel: cannot persist device identity at %s (errno %d); keeping legacy identity", hp, err);
+    return;
+  }
+
+  release_lock(lock_fd);
   g_data = fresh;
   g_active = true;
+  ensure_xart_gigalocker(g_data.uuid_str);
+  if (created) *created = true;
+}
+
+bool sync_mobilegestalt_cache(const char* root) {
+  if (!g_active || !root || !*root) return false;
+  std::string d(root);
+  while (d.size() > 1 && d.back() == '/') d.pop_back();
+  size_t slash = d.find_last_of('/');
+  if (slash != std::string::npos) d.resize(slash ? slash : 1);
+  else d = ".";
+  const std::string marker = (d == "/" ? "" : d) + "/device-identity.applied";
+
+  char want[96];
+  snprintf(want, sizeof want, "%s %s\n", g_data.serial, g_data.uuid_str);
+
+  char last[96] = {};
+  if (FILE* f = fopen(marker.c_str(), "r")) {
+    if (!fgets(last, sizeof last, f)) last[0] = '\0';
+    fclose(f);
+  }
+  if (strcmp(last, want) == 0) return false;
+
+  const std::string cache = std::string(root) +
+      "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
+      "/Library/Caches/com.apple.MobileGestalt.plist";
+  if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
+    return write_file_atomic(marker.c_str(), want, strlen(want));
+  }
+  return false;
 }
 
 void reset_for_test() {

@@ -231,14 +231,8 @@ int main(int argc, char** argv) {
   }
   // Load or generate the installation's persistent device identity once before the first fork
   // so IOKit, gethostuuid(), and network interfaces all agree.
-  bool device_id_created = false;
-  device_id::init(&device_id_created);
-  if (device_id_created && !scratch) {
-    const std::string cache = std::string(root) +
-        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
-        "/Library/Caches/com.apple.MobileGestalt.plist";
-    unlink(cache.c_str());
-  }
+  device_id::init();
+  if (!scratch) device_id::sync_mobilegestalt_cache(root);
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
