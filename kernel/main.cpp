@@ -34,6 +34,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "iokit.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "proc.h"
 #include "iokit.h"
@@ -275,6 +276,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  sandbox::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

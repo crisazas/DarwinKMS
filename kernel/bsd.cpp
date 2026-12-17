@@ -58,6 +58,7 @@
 #include "lock.h"
 #include "memobj.h"
 #include "path.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
@@ -735,8 +736,9 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-  if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-      d::is_macos_sealed_host_path(host_path)) {
+  const bool want_write = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+  if (sandbox::host_path_denied(host_path, want_write)) return Sys::fail(d::EPERM_);
+  if (want_write && d::is_macos_sealed_host_path(host_path)) {
     return Sys::fail(d::EROFS_);
   }
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
@@ -2448,6 +2450,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
                          : path::resolve(gstr(a[0]), false, hp))
         return Sys::fail(e);
+      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
@@ -2466,6 +2469,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp,
                           follow ? &st : nullptr, follow ? &have_st : nullptr))
         return Sys::fail(e);
+      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
     }
     case B_access: case B_faccessat: {
@@ -2481,6 +2485,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+      if (sandbox::host_path_denied(hp, (amode & W_OK) != 0)) return Sys::fail(d::EPERM_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       int r = access_guest(hp, amode, use_eff);
       return r ? Sys::fail(r) : Sys::ok();
@@ -2508,7 +2513,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
-          if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
+          if (sandbox::host_path_denied(hp, (mode & W_OK) != 0)) res = d::EPERM_;
+          else if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
@@ -2520,6 +2526,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int e = n == B_readlink ? path::resolve(gstr(a[0]), false, hp)
                               : at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
       if (e) return Sys::fail(e);
+      if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return n == B_readlink ? host(readlink(hp, gp<char>(a[1]), a[2]))
                              : host(readlink(hp, gp<char>(a[2]), a[3]));
     }
@@ -2926,31 +2933,64 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<char>(args[2]), cpath, need);
         return Sys::ok();
       }
+      auto copy_in_str = [](uint64_t p, char* out, size_t cap) -> int {
+        size_t len = 0;
+        while (len < cap) {
+          size_t n = std::min<size_t>(cap - len, 4096 - ((p + len) & 4095));
+          if (!copy_in(out + len, p + len, n)) return d::EFAULT_;
+          if (memchr(out + len, 0, n)) return 0;
+          len += n;
+        }
+        return d::ENAMETOOLONG_;
+      };
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 0x42) {
         // sandbox_set_container_path_for_audit_token: {pid, pidversion, path_ptr}.
         uint64_t args[3];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
-        if (args[2] && vm::range_in_guest(args[2], 1))
-          proc::set_container(static_cast<int32_t>(args[0]), gstr(args[2]));
+        if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        if (!sandbox::caller_may_manage_containers()) return Sys::fail(d::EPERM_);
+        if (!args[2]) return Sys::fail(d::EINVAL_);
+        char cpath[512];
+        if (int e = copy_in_str(args[2], cpath, sizeof cpath)) return Sys::fail(e);
+        if (cpath[0] && cpath[0] != '/') return Sys::fail(d::EINVAL_);
+        if (!proc::set_container(static_cast<int32_t>(args[0]), cpath)) return Sys::fail(d::ESRCH_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
-        // process enters a sandbox. The profile is not evaluated (nothing is denied).
+        // process enters a sandbox.
         proc::set_sandboxed();
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 2) {
-        // sandbox_check: {result*, pid, operation, type, ...}. The answer goes to result
-        // (the caller presets 0): nonzero for "denied", or, with no operation, for "is
+        // sandbox_check: {result*, pid, operation, type, filter_arg, ...}. The answer goes to
+        // result (the caller presets 0): nonzero for "denied", or, with no operation, for "is
         // sandboxed".
         uint64_t args[3];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
-        if (!vm::range_in_guest(args[0], 8)) return Sys::fail(d::EFAULT_);
-        uint64_t result = !args[2] && proc::sandboxed(static_cast<int32_t>(args[1]));
-        memcpy(gp<uint8_t>(args[0]), &result, 8);
+        if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        const int32_t target_pid = static_cast<int32_t>(args[1]);
+        uint64_t result = 0;
+        if (!args[2]) {
+          result = proc::sandboxed(target_pid) ? 1 : 0;
+        } else if (target_pid == 0 || target_pid == proc::self_pid()) {
+          char op[64];
+          if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
+          const bool is_read = strncmp(op, "file-read", 9) == 0;
+          const bool is_write = strncmp(op, "file-write", 10) == 0;
+          if (is_read || is_write) {
+            uint64_t extra[2] = {};
+            if (copy_in(extra, a[2] + sizeof args, sizeof extra) &&
+                (extra[0] & 0xffu) == 1 /*SANDBOX_FILTER_PATH*/ && extra[1]) {
+              char gpth[sandbox::kMaxSubjectLen];
+              if (copy_in_str(extra[1], gpth, sizeof gpth) == 0 && gpth[0]) {
+                char hp[path::kMax], canon[path::kMax];
+                const char* target = gpth;
+                if (path::resolve(gpth, true, hp, canon) == 0 && canon[0] == '/') target = canon;
+                if (sandbox::guest_path_denied(target, is_write)) result = 1;
+              }
+            }
+          }
+        }
+        if (!copy_out(args[0], &result, sizeof result)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 0x105) {
@@ -2966,53 +3006,54 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
         return Sys::ok();
       }
-      // The token format is ikernel's own, shared by issue and consume below.
-      constexpr char prefix[] =
-          "0000000000000000000000000000000000000000000000000000000000000000;"
-          "00;00000000;00000000;00000000;000000000000001a;";
-      constexpr char container_class[] = "com.apple.sandbox.container";
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 5) {
         // SYSCALL_EXTENSION_ISSUE: {ext_class, type, subject, flags, out_buf, pid, pidversion}.
-        // Callers (notably secinitd via sandbox_extension_issue_file_to_process) expect a
-        // non-empty NUL-terminated token written into out_buf (libsystem_sandbox allocates 0x3ff0).
+        // Issues a per-boot HMAC-SHA256 authenticated token into out_buf (libsystem_sandbox
+        // allocates 0x3ff0).
         uint64_t args[7];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
-        const char* cls = args[0] ? gstr(args[0]) : "com.apple.app-sandbox.read-write";
-        const char* subj = args[2] ? gstr(args[2]) : "";
-        char tok[2048];
-        int n = snprintf(tok, sizeof tok, "%s%s;01;0;%s", prefix, cls, subj);
-        size_t len = (n > 0 && static_cast<size_t>(n) < sizeof tok) ? static_cast<size_t>(n) + 1
-                                                                    : sizeof tok;
-        tok[len - 1] = '\0';
+        if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        char cls[sandbox::kMaxClassLen] = "com.apple.app-sandbox.read-write";
+        if (args[0]) {
+          if (int e = copy_in_str(args[0], cls, sizeof cls)) return Sys::fail(e);
+        }
+        char subj[sandbox::kMaxSubjectLen] = "";
+        if (args[2]) {
+          if (int e = copy_in_str(args[2], subj, sizeof subj)) return Sys::fail(e);
+        }
+        char tok[sandbox::kMaxTokenLen];
+        const int32_t target_pid = static_cast<int32_t>(args[5]);
+        int e = sandbox::issue_extension(cls, static_cast<uint32_t>(args[1]), subj, args[3],
+                                         target_pid, tok, sizeof tok);
+        if (e) return Sys::fail(e);
+        size_t len = strlen(tok) + 1;
         if (!copy_out(args[4], tok, len)) return Sys::fail(d::EFAULT_);
-        // macOS secinitd issues this class to a specific pid after spawn. Its HOME is
-        // still the user's home. A file extension alone does not make a container.
-        if (n > 0 && static_cast<size_t>(n) < sizeof tok && !strcmp(cls, container_class))
-          proc::issue_container(static_cast<int32_t>(args[5]), subj);
+        if (strcmp(cls, "com.apple.sandbox.container") == 0) proc::issue_container(target_pid, subj);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 6) {
         // SYSCALL_EXTENSION_CONSUME: {token, token_len, int64_t* handle_out}.
         uint64_t args[3];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
-        if (args[2]) {
-          static std::atomic<int64_t> next_ext_handle{1};
-          int64_t h = next_ext_handle.fetch_add(1, std::memory_order_relaxed);
-          if (!copy_out(args[2], &h, sizeof h)) return Sys::fail(d::EFAULT_);
+        if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        if (!args[0] || args[1] == 0 || args[1] > sandbox::kMaxTokenLen) return Sys::fail(d::EINVAL_);
+        if (args[2] && !vm::range_in_guest(args[2], sizeof(int64_t))) return Sys::fail(d::EFAULT_);
+        char tok[sandbox::kMaxTokenLen];
+        if (!copy_in(tok, args[0], args[1])) return Sys::fail(d::EFAULT_);
+        int64_t h = -1;
+        char cpath[512] = {};
+        if (int e = sandbox::consume_extension(tok, args[1], &h, cpath, sizeof cpath))
+          return Sys::fail(e);
+        if (args[2] && !copy_out(args[2], &h, sizeof h)) {
+          sandbox::release_extension(h);
+          return Sys::fail(d::EFAULT_);
         }
-        // The length includes the trailing NUL. Match the exact class and the path
-        // previously issued to this process before publishing it to call 4.
-        char tok[2048];
-        constexpr char suffix[] = ";01;0;";
-        constexpr size_t off = sizeof prefix + sizeof container_class + sizeof suffix - 3;
-        if (args[1] > off && args[1] <= sizeof tok && copy_in(tok, args[0], args[1]) &&
-            !memcmp(tok, prefix, sizeof prefix - 1) &&
-            !memcmp(tok + sizeof prefix - 1, container_class, sizeof container_class - 1) &&
-            !memcmp(tok + off - (sizeof suffix - 1), suffix, sizeof suffix - 1) &&
-            memchr(tok + off, 0, args[1] - off) == tok + args[1] - 1)
-          proc::consume_container(tok + off);
+        if (cpath[0]) proc::consume_container(cpath);
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 7) {
+        // SYSCALL_EXTENSION_RELEASE: {int64_t handle}.
+        int64_t handle = 0;
+        if (!copy_in(&handle, a[2], sizeof handle)) return Sys::fail(d::EFAULT_);
+        if (int e = sandbox::release_extension(handle)) return Sys::fail(e);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
@@ -3250,8 +3291,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
           return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
         };
-        if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-            d::is_macos_sealed_host_path(host)) {
+        const bool want_write =
+            (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+        if (sandbox::host_path_denied(host, want_write)) {
+          *err_out = d::EPERM_;
+          *stale_out = path_stale();
+          return -1;
+        }
+        if (want_write && d::is_macos_sealed_host_path(host)) {
           *err_out = d::EROFS_;
           *stale_out = path_stale();
           return -1;
@@ -3345,6 +3392,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
       }
+      if (sandbox::guest_path_denied(known, false)) return Sys::fail(d::EPERM_);
       size_t len = strlen(known) + 1;
       if (len > a[1]) return Sys::fail(d::ENOSPC_);
       memcpy(gp<char>(a[0]), known, len);
