@@ -37,6 +37,7 @@ constexpr uint8_t kFallbackMacEth[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03};
 
 Data g_data;
 bool g_active = false;
+bool g_read_failed = false;
 char g_boot_uuid[37] = {};
 
 bool fill_random(uint8_t* dst, size_t len) {
@@ -409,6 +410,7 @@ void release_lock(int fd) {
 void init(bool* created) {
   if (created) *created = false;
   g_active = false;
+  g_read_failed = false;
   g_data = Data{};
 
   // Always generate a fresh per-boot session UUID once before the first fork.
@@ -427,6 +429,7 @@ void init(bool* created) {
     return;
   }
   if (st == LoadStatus::kIoError) {
+    g_read_failed = true;
     logf("ikernel: cannot read device identity at %s (errno %d); preserving file", hp, errno);
     return;
   }
@@ -468,6 +471,7 @@ void init(bool* created) {
   if (st == LoadStatus::kIoError) {
     int err = errno;
     release_lock(lock_fd);
+    g_read_failed = true;
     logf("ikernel: cannot read device identity at %s under lock (errno %d); preserving file", hp, err);
     return;
   }
@@ -519,11 +523,13 @@ bool sync_mobilegestalt_cache(const char* root) {
 
 void reset_for_test() {
   g_active = false;
+  g_read_failed = false;
   g_data = Data{};
   g_boot_uuid[0] = '\0';
 }
 
 bool active() { return g_active; }
+bool read_failed() { return g_read_failed; }
 const Data& get() { return g_data; }
 const char* serial() { return g_active ? g_data.serial : "F2LXJ0NN0D27"; }
 const char* mlb() { return g_active ? g_data.mlb : "C07D27000000000AB"; }

@@ -42,6 +42,11 @@ void reset_for_test();
 // True when a per-installation identity was loaded or created by init().
 bool active();
 
+// True when init() encountered an I/O/permission error reading an existing identity file.
+// Consumers apply the same fallback values across IOKit and BSD so guest interfaces remain
+// consistent while the unreadable file is preserved.
+bool read_failed();
+
 const Data& get();
 const char* serial();
 const char* mlb();
