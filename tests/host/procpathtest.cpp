@@ -224,10 +224,9 @@ int main() {
     char snap[512];
     int reads = 0;
     while (!stop.load(std::memory_order_acquire) || reads < 1000) {
-      if (proc::self_container(snap, sizeof snap)) {
-        if (strcmp(snap, path_a) != 0 && strcmp(snap, path_b) != 0) {
-          torn.fetch_add(1, std::memory_order_relaxed);
-        }
+      if (!proc::self_container(snap, sizeof snap) ||
+          (strcmp(snap, path_a) != 0 && strcmp(snap, path_b) != 0)) {
+        torn.fetch_add(1, std::memory_order_relaxed);
       }
       ++reads;
     }
