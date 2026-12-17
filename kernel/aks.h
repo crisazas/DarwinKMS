@@ -155,6 +155,8 @@ inline LoadResult read_key_file(const std::string& path, uint8_t out[kMasterKeyS
   return LoadResult::kOk;
 }
 
+using DirSyncFn = bool (*)(const std::string& dir);
+
 inline bool fsync_dir(const std::string& dir) {
   int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dfd < 0) return false;
@@ -168,7 +170,8 @@ inline bool fsync_dir(const std::string& dir) {
   return rc == 0;
 }
 
-inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKeySize]) {
+inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKeySize],
+                             DirSyncFn sync_dir = fsync_dir) {
   std::string tmpl = dst + ".tmp.XXXXXX";
   std::vector<char> tmp(tmpl.begin(), tmpl.end());
   tmp.push_back('\0');
@@ -206,7 +209,7 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
   // Sync the containing directory so the rename is durable before any Keychain entry is
   // sealed with this key.
   const std::string dir = parent_dir_of(dst.c_str());
-  if (dir.empty() || !fsync_dir(dir)) return false;
+  if (dir.empty() || !sync_dir(dir)) return false;
   return true;
 }
 
@@ -231,14 +234,24 @@ inline void release_lock(int fd) {
 }
 
 inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize], RandomFn rng,
-                              bool* created) {
+                              bool* created, DirSyncFn sync_dir = fsync_dir) {
   if (created) *created = false;
   if (dir.empty() || dir == "/") return false;
   const std::string key_path = dir + "/aks.key";
   const std::string lock_path = dir + "/.aks.key.lock";
 
   LoadResult st = read_key_file(key_path, out);
-  if (st == LoadResult::kOk) return true;
+  if (st == LoadResult::kOk) {
+    // Establish directory-entry durability before enabling sealing so a concurrent or
+    // subsequent initializer cannot reuse a newly renamed key whose directory sync failed.
+    if (!sync_dir(dir)) {
+      const int err = errno;
+      crypto::secure_zero(out, kMasterKeySize);
+      errno = err;
+      return false;
+    }
+    return true;
+  }
   if (st != LoadResult::kNotFound) {
     if (st == LoadResult::kMalformed) errno = EINVAL;
     return false;
@@ -252,6 +265,13 @@ inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize
   // unreadable key files untouched so a recoverable installation key is never destroyed.
   st = read_key_file(key_path, out);
   if (st == LoadResult::kOk) {
+    if (!sync_dir(dir)) {
+      const int err = errno;
+      release_lock(lock_fd);
+      crypto::secure_zero(out, kMasterKeySize);
+      errno = err;
+      return false;
+    }
     release_lock(lock_fd);
     return true;
   }
@@ -273,7 +293,7 @@ inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize
     }
     if (is_nonzero_key(fresh)) break;
   }
-  if (!is_nonzero_key(fresh) || !write_key_atomic(key_path, fresh)) {
+  if (!is_nonzero_key(fresh) || !write_key_atomic(key_path, fresh, sync_dir)) {
     const int err = errno;
     release_lock(lock_fd);
     crypto::secure_zero(fresh, sizeof fresh);
@@ -295,7 +315,8 @@ inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize
 // mutate a live installation's home directory. On read/write errors, preserves any existing file
 // and leaves master_key_ready() == false rather than sealing with an unpersisted ephemeral key.
 inline bool init_master_key(const char* root, const char* scratch = nullptr,
-                            RandomFn rng = default_random, bool* created = nullptr) {
+                            RandomFn rng = default_random, bool* created = nullptr,
+                            key_store::DirSyncFn sync_dir = key_store::fsync_dir) {
   if (created) *created = false;
   reset_master_key_for_test();
   const std::string home = key_store::parent_dir_of(root);
@@ -304,6 +325,12 @@ inline bool init_master_key(const char* root, const char* scratch = nullptr,
       uint8_t existing[kMasterKeySize];
       const auto st = key_store::read_key_file(home + "/aks.key", existing);
       if (st == key_store::LoadResult::kOk) {
+        if (!sync_dir(home)) {
+          const int err = errno;
+          crypto::secure_zero(existing, sizeof existing);
+          errno = err;
+          return false;
+        }
         memcpy(g_master_key, existing, kMasterKeySize);
         crypto::secure_zero(existing, sizeof existing);
         g_master_key_ready = true;
@@ -315,7 +342,7 @@ inline bool init_master_key(const char* root, const char* scratch = nullptr,
       }
     }
     uint8_t scratch_key[kMasterKeySize];
-    if (key_store::ensure_key_in_dir(scratch, scratch_key, rng, created)) {
+    if (key_store::ensure_key_in_dir(scratch, scratch_key, rng, created, sync_dir)) {
       memcpy(g_master_key, scratch_key, kMasterKeySize);
       crypto::secure_zero(scratch_key, sizeof scratch_key);
       g_master_key_ready = true;
@@ -324,7 +351,7 @@ inline bool init_master_key(const char* root, const char* scratch = nullptr,
     return false;
   }
   uint8_t key[kMasterKeySize];
-  if (!key_store::ensure_key_in_dir(home, key, rng, created)) return false;
+  if (!key_store::ensure_key_in_dir(home, key, rng, created, sync_dir)) return false;
   memcpy(g_master_key, key, kMasterKeySize);
   crypto::secure_zero(key, sizeof key);
   g_master_key_ready = true;

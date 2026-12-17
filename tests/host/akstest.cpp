@@ -856,7 +856,11 @@ int main() {
       char buf[256];
       snprintf(buf, sizeof buf, "%s/%s.XXXXXX", tmp, tag);
       char* d = mkdtemp(buf);
-      return d ? std::string(d) : std::string();
+      if (!d) {
+        perror("mkdtemp");
+        exit(2);
+      }
+      return std::string(d);
     };
     const std::string home1 = make_home("akstest-h1");
     const std::string home2 = make_home("akstest-h2");
@@ -936,6 +940,47 @@ int main() {
             "malformed aks.key original bytes remain completely intact");
       std::error_code bec;
       std::filesystem::remove_all(bad_home, bec);
+    }
+
+    // Injected directory-sync failure after rename keeps sealing disabled on initial creation
+    // AND on subsequent normal / scratch retries until directory sync succeeds.
+    {
+      static bool g_fail_sync = false;
+      auto injected_sync = [](const std::string& dir) -> bool {
+        if (g_fail_sync) {
+          errno = EIO;
+          return false;
+        }
+        return key_store::fsync_dir(dir);
+      };
+      const std::string sync_home = make_home("akstest-dirsync");
+      const std::string sync_root = sync_home + "/root";
+      mkdir(sync_root.c_str(), 0755);
+      g_fail_sync = true;
+      check(!init_master_key(sync_root.c_str(), nullptr, default_random, &created, injected_sync) &&
+                !master_key_ready(),
+            "dir-sync failure after rename leaves master_key_ready false");
+      check(stat((sync_home + "/aks.key").c_str(), &st) == 0 && st.st_size == 32,
+            "aks.key became visible on disk after rename before dir-sync failed");
+      check(!init_master_key(sync_root.c_str(), nullptr, default_random, &created, injected_sync) &&
+                !master_key_ready(),
+            "subsequent normal retry still fails while dir-sync fails");
+      check(!init_master_key(sync_root.c_str(), scratch_dir.c_str(), default_random, &created, injected_sync) &&
+                !master_key_ready(),
+            "subsequent scratch retry still fails while dir-sync fails");
+      std::vector<uint8_t> refused;
+      check(wrap_key(0, 10, symkey.data(), symkey.size(), refused) == kReturnError,
+            "wrap_key refuses sealing until dir-sync succeeds");
+      g_fail_sync = false;
+      check(init_master_key(sync_root.c_str(), nullptr, default_random, &created, injected_sync) &&
+                master_key_ready() && !created,
+            "retry once dir-sync succeeds loads existing key and enables sealing");
+      std::vector<uint8_t> ws, us;
+      check(wrap_key(0, 10, symkey.data(), symkey.size(), ws) == kReturnSuccess &&
+                unwrap_key(0, 10, ws.data(), ws.size(), us) == kReturnSuccess && us == symkey,
+            "sealing and unwrapping succeed after dir-sync recovery");
+      std::error_code sec;
+      std::filesystem::remove_all(sync_home, sec);
     }
 
     // Unreadable existing aks.key (chmod 0000) is preserved and refuses sealing
