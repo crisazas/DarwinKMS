@@ -1065,15 +1065,37 @@ Sys do_mmap(const uint64_t* a) {
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
+  struct stat st;
+  const bool have_stat = !anon && !shared && off >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
   if (code) {
-    struct stat st;
-    if (fstat(fd, &st) == 0 && st.st_size > off) {
+    if (have_stat && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
       loader::rewrite_tpidrro(addr, bytes);
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
     mprotect(r, len, prot);
+  }
+  // XNU arm64 uses 16 KiB pages, so the partial final 16 KiB page of a regular file is zero-filled
+  // to the 16 KiB boundary. On a 4 KiB Linux host, Linux only backs through the 4 KiB boundary
+  // and raises SIGBUS (BUS_ADRERR) on the remaining sub-pages of that guest page (e.g. searchd
+  // mapping 8 KiB Spotlight index files with MAP_PRIVATE and a guard page at +16 KiB). Overlay
+  // those sub-pages with private anonymous zero pages while leaving pages at or past
+  // round_up(in_file) file-backed so out-of-range accesses still raise SIGBUS as on XNU.
+  if (have_stat && st.st_size > off) {
+    static const uint64_t host_page = []() {
+      long p = sysconf(_SC_PAGESIZE);
+      return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
+    }();
+    const vm::Range tail = vm::private_file_tail(static_cast<uint64_t>(st.st_size - off), len, host_page);
+    if (tail.hi > tail.lo) {
+      void* p = reinterpret_cast<void*>(addr + tail.lo);
+      size_t n = static_cast<size_t>(tail.hi - tail.lo);
+      if (mmap(p, n, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED &&
+          (prot & PROT_EXEC)) {
+        (void)mmap(p, n, prot & ~PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      }
+    }
   }
   vm::mark(addr, len, true);
   memobj::bump_maps_gen();
