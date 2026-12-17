@@ -1371,7 +1371,7 @@ public final class SettingsActivity extends Activity {
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), pointsLabel(display.points),
+            row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
@@ -2142,10 +2142,15 @@ public final class SettingsActivity extends Activity {
         }, "delete system files").start();
     }
 
-    /** A width in points, and whether at 3× it is this screen's resolution. */
-    private String pointsLabel(int points) {
-        return getString(Device.phoneDisplay(this, points, 3).nativeFit()
-                ? R.string.phone_points_native : R.string.phone_points, points);
+    /** A width in points, or Auto (fit to this screen's real resolution without supersampling). */
+    private String pointsLabel(int requested, PhoneDisplay current) {
+        if (requested == PhoneDisplay.AUTO) {
+            PhoneDisplay fit = Device.phoneDisplay(this, PhoneDisplay.AUTO, current.quality);
+            return getString(fit.nativeFit() ? R.string.phone_points_auto_native : R.string.phone_points_auto,
+                    fit.points, fit.mode());
+        }
+        return getString(Device.phoneDisplay(this, requested, 3).nativeFit()
+                ? R.string.phone_points_native : R.string.phone_points, requested);
     }
 
     /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
@@ -2156,14 +2161,21 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
+        int[] choices;
+        if (zoom) {
+            choices = new int[PhoneDisplay.WIDTHS.length + 1];
+            choices[0] = PhoneDisplay.AUTO;
+            System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 1, PhoneDisplay.WIDTHS.length);
+        } else {
+            choices = new int[]{2, 3, PhoneDisplay.AUTO};
+        }
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.quality)) checked = i;
-            labels[i] = zoom ? pointsLabel(n)
-                    : qualityLabel(Device.phoneDisplay(this, current.points, n));
+            if (n == (zoom ? current.requestedWidth : current.quality)) checked = i;
+            labels[i] = zoom ? pointsLabel(n, current)
+                    : qualityLabel(Device.phoneDisplay(this, current.requestedWidth, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();

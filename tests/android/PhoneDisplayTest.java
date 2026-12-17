@@ -32,9 +32,22 @@ public final class PhoneDisplayTest {
         if (!new PhoneDisplay(406, 2).spec().equals("812x1756@2")) throw new AssertionError();
         if (!new PhoneDisplay(406, 3, false, 1220, 2712).spec().equals("1218x2706@3"))
             throw new AssertionError("406 pt on a tall phone");
-        // A 1080 x 2340 panel (Galaxy A56): 360 pt at 3x is its own pixels, 390 pt draws more.
+        // A 1080 x 2340 panel (Galaxy A56 / S25): 360 pt at 3x is its own pixels, 390 pt draws more.
         PhoneDisplay a56 = new PhoneDisplay(360, 3, false, 1080, 2340);
         if (!a56.spec().equals("1080x2340@3") || !a56.nativeFit()) throw new AssertionError(a56.spec());
+        PhoneDisplay a56Auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2340);
+        if (a56Auto.requestedWidth != PhoneDisplay.AUTO || !a56Auto.spec().equals("1080x2340@3")
+                || !a56Auto.nativeFit()) throw new AssertionError(a56Auto.spec());
+        PhoneDisplay fhd20x9Auto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1080, 2400);
+        if (!fhd20x9Auto.spec().equals("1080x2400@3") || !fhd20x9Auto.nativeFit())
+            throw new AssertionError(fhd20x9Auto.spec());
+        PhoneDisplay qhdAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1440, 3120);
+        if (!qhdAuto.spec().equals("1170x2538@3")) throw new AssertionError(qhdAuto.spec());
+        PhoneDisplay hdAuto2x = new PhoneDisplay(PhoneDisplay.AUTO, 2, false, 720, 1600);
+        if (!hdAuto2x.spec().equals("720x1600@2") || !hdAuto2x.nativeFit())
+            throw new AssertionError(hdAuto2x.spec());
+        PhoneDisplay tabletAuto = new PhoneDisplay(PhoneDisplay.AUTO, 3, false, 1600, 2400);
+        if (!tabletAuto.standard()) throw new AssertionError(tabletAuto.spec());
         PhoneDisplay a56Stock = new PhoneDisplay(390, 3, false, 1080, 2340);
         if (!a56Stock.spec().equals("1170x2538@3") || a56Stock.nativeFit()) throw new AssertionError(a56Stock.spec());
         if (new PhoneDisplay(360, 3).nativeFit()) throw new AssertionError("no panel, no native fit");
