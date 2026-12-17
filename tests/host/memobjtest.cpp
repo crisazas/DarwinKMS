@@ -1297,6 +1297,75 @@ int main() {
     vm::release(peer2_va, len);
   }
 
+  // Sub-page private file tail coalescing preserves 16 KiB guest page boundaries in VM queries.
+  {
+    const uint64_t base = 0x32d678000ull;
+    // Case 1: 8 KiB file mapped 32 KiB -> split into [0,8K) + [8K,16K) anon + [16K,32K) file.
+    std::vector<memobj::Region> split3 = {
+        {base, base + 0x2000, 0, PROT_READ, false},
+        {base + 0x2000, base + 0x4000, 0, PROT_READ, false},
+        {base + 0x4000, base + 0x8000, 0x4000, PROT_READ, false},
+    };
+    memobj::coalesce_subpage_tails(split3);
+    check(split3.size() == 1 && split3[0].lo == base && split3[0].hi == base + 0x8000 &&
+              split3[0].offset == 0 && split3[0].prot == PROT_READ && !split3[0].shared,
+          "coalesce_subpage_tails: 3-VMA split rejoins into one 32 KiB region with offset 0");
+
+    // Case 2: 8 KiB file with a separate anonymous guard page at +16 KiB that Linux merged with
+    // the [8K,16K) anonymous tail into [8K,32K).
+    std::vector<memobj::Region> merged_guard = {
+        {base, base + 0x2000, 0x8000, PROT_READ, false},
+        {base + 0x2000, base + 0x8000, 0, PROT_READ, false},
+    };
+    memobj::coalesce_subpage_tails(merged_guard);
+    check(merged_guard.size() == 2 && merged_guard[0].lo == base &&
+              merged_guard[0].hi == base + 0x4000 && merged_guard[0].offset == 0x8000 &&
+              merged_guard[1].lo == base + 0x4000 && merged_guard[1].hi == base + 0x8000 &&
+              merged_guard[1].offset == 0,
+          "coalesce_subpage_tails: preserves 16 KiB boundary when tail merges with guard page");
+
+    // Case 3: live 4 KiB host mapping queried via memobj::region() returns guest-aligned region.
+    const long hpage_raw = sysconf(_SC_PAGESIZE);
+    const uint64_t host_page = hpage_raw > 0 ? static_cast<uint64_t>(hpage_raw) : 4096ull;
+    if (host_page < vm::kPage) {
+      char path[] = "/data/local/tmp/idroid-memobj-tail.XXXXXX";
+      int fd = mkstemp(path);
+      if (fd < 0) {
+        char fallback[] = "/tmp/idroid-memobj-tail.XXXXXX";
+        fd = mkstemp(fallback);
+        if (fd >= 0) unlink(fallback);
+      } else {
+        unlink(path);
+      }
+      check(fd >= 0, "region tail: created temporary 8 KiB file");
+      if (fd >= 0) {
+        uint8_t zeros[8192] = {};
+        check(write(fd, zeros, sizeof zeros) == static_cast<ssize_t>(sizeof zeros),
+              "region tail: wrote 8 KiB file");
+        const uint64_t va = 0x402800000ull;
+        const size_t map_len = 2 * vm::kPage;
+        void* m = mmap(reinterpret_cast<void*>(va), map_len, PROT_READ,
+                       MAP_PRIVATE | MAP_FIXED, fd, 0);
+        check(m == reinterpret_cast<void*>(va), "region tail: mapped 32 KiB file");
+        const vm::Range tail = vm::private_file_tail(sizeof zeros, map_len, host_page);
+        void* ov = mmap(reinterpret_cast<void*>(va + tail.lo),
+                        static_cast<size_t>(tail.hi - tail.lo), PROT_READ,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        check(ov == reinterpret_cast<void*>(va + tail.lo), "region tail: installed zero tail");
+        memobj::bump_maps_gen();
+        memobj::Region r0{}, r1{};
+        check(memobj::region(va, &r0) && r0.lo == va && r0.hi == va + map_len && r0.offset == 0,
+              "region tail: query at base reports contiguous 32 KiB guest region");
+        check(memobj::region(va + 0x2000, &r1) && r1.lo == va && r1.hi == va + map_len &&
+                  r1.offset == 0,
+              "region tail: query inside sub-page tail reports parent 32 KiB guest region");
+        vm::release(va, map_len);
+        memobj::bump_maps_gen();
+        close(fd);
+      }
+    }
+  }
+
   cleanup_dir(path::g_shm_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

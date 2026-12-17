@@ -994,10 +994,24 @@ int map_reopened(void* arg) {
 
 Lock& fd_slot(int fd);
 
-void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+struct MapFileMeta {
+  bool is_reg = false;
+  int64_t size = 0;
+};
+
+void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
+               MapFileMeta* meta = nullptr) {
   if (fd < 0) return mmap(addr, len, prot, flags, fd, off);
-  // Keep the probe, access check and clone on the same description.
+  // Keep the probe, metadata lookup, access check and clone on the same description.
   Hold slot(fd_slot(fd));
+  auto record_meta = [&]() {
+    if (!meta) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+      meta->is_reg = true;
+      meta->size = static_cast<int64_t>(st.st_size);
+    }
+  };
   MappingLock ownership;
   {
     // Protect the probe slot from guest close/dup2 and fork from allocation
@@ -1005,11 +1019,19 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
     Hold guard(g_open_lock);
     ownership = mapped_flock(fd);
   }
-  if (ownership == MappingLock::None) return mmap(addr, len, prot, flags, fd, off);
+  if (ownership == MappingLock::None) {
+    void* r = mmap(addr, len, prot, flags, fd, off);
+    if (r != MAP_FAILED) record_meta();
+    return r;
+  }
   int status = fcntl(fd, F_GETFL);
   if (status < 0) return MAP_FAILED;
   int mode = status & O_ACCMODE;
-  if (mode == O_WRONLY || (status & O_PATH)) return mmap(addr, len, prot, flags, fd, off);
+  if (mode == O_WRONLY || (status & O_PATH)) {
+    void* r = mmap(addr, len, prot, flags, fd, off);
+    if (r != MAP_FAILED) record_meta();
+    return r;
+  }
   if (flags & MAP_PRIVATE) mode = O_RDONLY;
   MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
   path::format_proc_self_fd(request.path, sizeof request.path, fd);
@@ -1019,7 +1041,10 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
   int result;
   do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
   if (result < 0) return MAP_FAILED;
-  if (WIFEXITED(status) && !WEXITSTATUS(status)) return addr;  // always MAP_FIXED
+  if (WIFEXITED(status) && !WEXITSTATUS(status)) {
+    record_meta();
+    return addr;  // always MAP_FIXED
+  }
   errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
   return MAP_FAILED;
 }
@@ -1057,19 +1082,23 @@ Sys do_mmap(const uint64_t* a) {
   // TPIDRRO_EL0 is 0. Unity's UnityFramework wrote its TSD slot through it at start (Sneaky
   // Sasquatch: SIGSEGV at 0x860). Mapped writable for the rewrite, which copies only the pages it
   // changes, then given the asked protection; only the file's own bytes are scanned.
+  static const uint64_t host_page = []() {
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
+  }();
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
+  const bool need_meta = !anon && !shared && off >= 0 && (code || host_page < vm::kPage);
+  MapFileMeta meta{};
   void* r = map_file(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
-                     anon ? -1 : fd, anon ? 0 : off);
+                     anon ? -1 : fd, anon ? 0 : off, need_meta ? &meta : nullptr);
   if (r == MAP_FAILED) {
     int e = errno;
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
-  struct stat st;
-  const bool have_stat = !anon && !shared && off >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
   if (code) {
-    if (have_stat && st.st_size > off) {
-      uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
+    if (meta.is_reg && meta.size > off) {
+      uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
       loader::rewrite_tpidrro(addr, bytes);
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
@@ -1082,18 +1111,22 @@ Sys do_mmap(const uint64_t* a) {
   // mapping 8 KiB Spotlight index files with MAP_PRIVATE and a guard page at +16 KiB). Overlay
   // those sub-pages with private anonymous zero pages while leaving pages at or past
   // round_up(in_file) file-backed so out-of-range accesses still raise SIGBUS as on XNU.
-  if (have_stat && st.st_size > off) {
-    static const uint64_t host_page = []() {
-      long p = sysconf(_SC_PAGESIZE);
-      return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
-    }();
-    const vm::Range tail = vm::private_file_tail(static_cast<uint64_t>(st.st_size - off), len, host_page);
+  if (meta.is_reg && meta.size > off && host_page < vm::kPage) {
+    const vm::Range tail = vm::private_file_tail(static_cast<uint64_t>(meta.size - off), len, host_page);
     if (tail.hi > tail.lo) {
       void* p = reinterpret_cast<void*>(addr + tail.lo);
       size_t n = static_cast<size_t>(tail.hi - tail.lo);
-      if (mmap(p, n, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED &&
-          (prot & PROT_EXEC)) {
-        (void)mmap(p, n, prot & ~PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (mmap(p, n, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        int e = errno;
+        if (!(flags & d::MAP_FIXED_)) {
+          vm::release(addr, len);
+        } else {
+          (void)mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+          vm::mark(addr, len, false);
+        }
+        memobj::bump_maps_gen();
+        return Sys::fail(d::err(e));
       }
     }
   }

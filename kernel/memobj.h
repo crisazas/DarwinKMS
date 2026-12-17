@@ -11,6 +11,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace idroid::memobj {
 
@@ -84,6 +85,9 @@ struct Region {
   bool shared;
 };
 bool region(uint64_t at, Region* out);
+// Coalesces 4 KiB sub-page anonymous zero-fill tails installed inside a 16 KiB guest page
+// back into their parent private mapping so VM region queries report guest page boundaries.
+void coalesce_subpage_tails(std::vector<Region>& regs);
 
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);

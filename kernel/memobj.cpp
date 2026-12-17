@@ -1063,6 +1063,7 @@ bool host_region(uint64_t at, Region* out) {
       }
       if (snap.single_probes <= 4) {
         bool found = false;
+        bool subpage = false;
         const uint64_t start = at > glo ? at : glo;
         if (try_procmap_query(
                 fd, start,
@@ -1070,11 +1071,16 @@ bool host_region(uint64_t at, Region* out) {
                   if (lo >= ghi) return false;
                   if (prot == 0) return true;
                   const uint64_t clo = lo < glo ? glo : lo;
+                  if (((clo | hi) & (vm::kPage - 1)) != 0) {
+                    subpage = true;
+                    return false;
+                  }
                   *out = {clo, hi, off, logical_prot(clo, prot), shared};
                   found = true;
                   return false;
                 },
-                0, /*need_name=*/false)) {
+                0, /*need_name=*/false) &&
+            !subpage) {
           close(fd);
           return found;
         }
@@ -1105,6 +1111,7 @@ bool host_region(uint64_t at, Region* out) {
       snap.regs.clear();
       return false;
     }
+    coalesce_subpage_tails(snap.regs);
     snap.gen = gen;
     snap.ghi = ghi;
     snap.pid = pid;
@@ -1126,6 +1133,41 @@ bool noted_region(uint64_t at, Region* out) {
 }
 
 }  // namespace
+
+void coalesce_subpage_tails(std::vector<Region>& regs) {
+  if (regs.size() < 2) return;
+  size_t out = 0;
+  for (size_t i = 0; i < regs.size(); ++i) {
+    Region cur = regs[i];
+    if (!cur.shared && (cur.hi & (vm::kPage - 1)) != 0 && i + 1 < regs.size()) {
+      const uint64_t g_end = vm::round_up(cur.hi);
+      Region& tail = regs[i + 1];
+      if (!tail.shared && tail.lo == cur.hi && tail.offset == 0 && tail.prot == cur.prot &&
+          tail.hi >= g_end) {
+        cur.hi = g_end;
+        if (tail.hi == g_end) {
+          ++i;
+          // If the original private file mapping continued past the guest page (len > guest_end),
+          // rejoin its contiguous file-backed remainder as one logical region.
+          if (i + 1 < regs.size()) {
+            const Region& rest = regs[i + 1];
+            if (!rest.shared && rest.lo == cur.hi && rest.prot == cur.prot &&
+                rest.offset == cur.offset + (rest.lo - cur.lo)) {
+              cur.hi = rest.hi;
+              ++i;
+            }
+          }
+        } else {
+          // Linux merged an adjacent anonymous mapping (e.g. guard page at +16 KiB) with the
+          // sub-page tail: keep the guest page boundary between the file region and that mapping.
+          tail.lo = g_end;
+        }
+      }
+    }
+    regs[out++] = cur;
+  }
+  regs.resize(out);
+}
 
 bool region(uint64_t at, Region* out) {
   if (noted_region(at, out)) return true;
