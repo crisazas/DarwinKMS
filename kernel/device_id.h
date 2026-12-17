@@ -48,10 +48,10 @@ bool active();
 bool read_failed();
 
 const Data& get();
-const char* serial();
+const char* serial(bool is_mac = false, bool is_pad = false);
 const char* mlb();
-const char* uuid_str();
-const uint8_t* uuid_bytes();
+const char* uuid_str(bool is_mac = false);
+const uint8_t* uuid_bytes(bool is_mac = false);
 uint64_t ecid();
 const uint8_t* mac_wifi();
 const uint8_t* mac_bt();

@@ -1086,10 +1086,13 @@ void configure_platform() {
     if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
   }
 
+  const bool is_mac = identity::mac();
+  const bool is_pad = strncmp(identity::get().machine, "iPad", 4) == 0;
   const bool apply_identity = device_id::active() || device_id::read_failed();
   const std::string serial = g_serial_override[0]
                                  ? std::string(g_serial_override)
-                                 : (apply_identity ? std::string(device_id::serial()) : g_default_serial);
+                                 : (apply_identity ? std::string(device_id::serial(is_mac, is_pad))
+                                                   : g_default_serial);
   Value serial_str;
   serial_str.t = Value::kString;
   serial_str.s = serial;
@@ -1106,7 +1109,7 @@ void configure_platform() {
   Value mac_eth_data;
   if (apply_identity) {
     uuid_str.t = Value::kString;
-    uuid_str.s = device_id::uuid_str();
+    uuid_str.s = device_id::uuid_str(is_mac);
 
     mlb_data.t = Value::kData;
     mlb_data.s = device_id::mlb();

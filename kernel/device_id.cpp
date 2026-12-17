@@ -31,6 +31,11 @@ constexpr uint8_t kFallbackUuid[16] = {
     0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01,
 };
 constexpr char kFallbackUuidStr[] = "6B0E3C9A-1D27-4F2A-9C11-D27A00000001";
+constexpr uint8_t kFallbackMacUuid[16] = {
+    0x6B, 0x0E, 0x3C, 0x9A, 0xDA, 0xC0, 0x4F, 0x2A,
+    0x9C, 0x11, 0xDA, 0xC0, 0x00, 0x00, 0x00, 0x01,
+};
+constexpr char kFallbackMacUuidStr[] = "6B0E3C9A-DAC0-4F2A-9C11-DAC000000001";
 constexpr uint8_t kFallbackMacWifi[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
 constexpr uint8_t kFallbackMacBt[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
 constexpr uint8_t kFallbackMacEth[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03};
@@ -531,10 +536,21 @@ void reset_for_test() {
 bool active() { return g_active; }
 bool read_failed() { return g_read_failed; }
 const Data& get() { return g_data; }
-const char* serial() { return g_active ? g_data.serial : "F2LXJ0NN0D27"; }
+const char* serial(bool is_mac, bool is_pad) {
+  if (g_active) return g_data.serial;
+  if (is_mac) return "C02MAC00IDRD";
+  if (is_pad) return "F2LXJ0NN0J31";
+  return "F2LXJ0NN0D27";
+}
 const char* mlb() { return g_active ? g_data.mlb : "C07D27000000000AB"; }
-const char* uuid_str() { return g_active ? g_data.uuid_str : kFallbackUuidStr; }
-const uint8_t* uuid_bytes() { return g_active ? g_data.uuid_bytes : kFallbackUuid; }
+const char* uuid_str(bool is_mac) {
+  if (g_active) return g_data.uuid_str;
+  return is_mac ? kFallbackMacUuidStr : kFallbackUuidStr;
+}
+const uint8_t* uuid_bytes(bool is_mac) {
+  if (g_active) return g_data.uuid_bytes;
+  return is_mac ? kFallbackMacUuid : kFallbackUuid;
+}
 uint64_t ecid() { return g_active ? g_data.ecid : 0x001A2B3C4D5E6F70ULL; }
 const uint8_t* mac_wifi() { return g_active ? g_data.mac_wifi : kFallbackMacWifi; }
 const uint8_t* mac_bt() { return g_active ? g_data.mac_bt : kFallbackMacBt; }
