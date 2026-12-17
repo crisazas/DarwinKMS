@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -110,7 +111,8 @@ enum class LoadResult { kOk, kNotFound, kMalformed, kIoError };
 
 inline std::string parent_dir_of(const char* path) {
   if (!path || !*path) return {};
-  std::string d(path);
+  char resolved[PATH_MAX];
+  std::string d = (realpath(path, resolved) != nullptr) ? std::string(resolved) : std::string(path);
   while (d.size() > 1 && d.back() == '/') d.pop_back();
   const size_t slash = d.find_last_of('/');
   if (slash == std::string::npos) return ".";
@@ -153,6 +155,19 @@ inline LoadResult read_key_file(const std::string& path, uint8_t out[kMasterKeyS
   return LoadResult::kOk;
 }
 
+inline bool fsync_dir(const std::string& dir) {
+  int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) return false;
+  int rc = fsync(dfd);
+  int err = rc == 0 ? 0 : errno;
+  if (close(dfd) != 0 && rc == 0) {
+    rc = -1;
+    err = errno;
+  }
+  if (rc != 0) errno = err;
+  return rc == 0;
+}
+
 inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKeySize]) {
   std::string tmpl = dst + ".tmp.XXXXXX";
   std::vector<char> tmp(tmpl.begin(), tmpl.end());
@@ -188,6 +203,10 @@ inline bool write_key_atomic(const std::string& dst, const uint8_t key[kMasterKe
     errno = err;
     return false;
   }
+  // Sync the containing directory so the rename is durable before any Keychain entry is
+  // sealed with this key.
+  const std::string dir = parent_dir_of(dst.c_str());
+  if (dir.empty() || !fsync_dir(dir)) return false;
   return true;
 }
 
@@ -220,20 +239,24 @@ inline bool ensure_key_in_dir(const std::string& dir, uint8_t out[kMasterKeySize
 
   LoadResult st = read_key_file(key_path, out);
   if (st == LoadResult::kOk) return true;
-  if (st == LoadResult::kIoError) return false;
+  if (st != LoadResult::kNotFound) {
+    if (st == LoadResult::kMalformed) errno = EINVAL;
+    return false;
+  }
 
   int lock_fd = acquire_lock(lock_path);
   if (lock_fd < 0) return false;
 
-  // Re-check under the lock so concurrent first initializers converge on one winning key
-  // and transient read errors never clobber an existing key file.
+  // Re-check under the lock so concurrent first initializers converge on one winning key.
+  // Only generate a new key when the file is absent (kNotFound); preserve malformed or
+  // unreadable key files untouched so a recoverable installation key is never destroyed.
   st = read_key_file(key_path, out);
   if (st == LoadResult::kOk) {
     release_lock(lock_fd);
     return true;
   }
-  if (st == LoadResult::kIoError) {
-    const int err = errno;
+  if (st != LoadResult::kNotFound) {
+    const int err = (st == LoadResult::kMalformed) ? EINVAL : errno;
     release_lock(lock_fd);
     errno = err;
     return false;
@@ -286,7 +309,10 @@ inline bool init_master_key(const char* root, const char* scratch = nullptr,
         g_master_key_ready = true;
         return true;
       }
-      if (st == key_store::LoadResult::kIoError) return false;
+      if (st != key_store::LoadResult::kNotFound) {
+        if (st == key_store::LoadResult::kMalformed) errno = EINVAL;
+        return false;
+      }
     }
     uint8_t scratch_key[kMasterKeySize];
     if (key_store::ensure_key_in_dir(scratch, scratch_key, rng, created)) {
@@ -688,7 +714,9 @@ inline int32_t unwrap_key(int32_t keybag_handle, uint32_t key_class, const uint8
                           size_t wrapped_len, std::vector<uint8_t>& out,
                           const uint8_t* master_key = nullptr) {
   out.clear();
-  if (!wrapped || wrapped_len == 0) return kReturnBadArgument;
+  // Selector 10 accepts at most 64 plaintext bytes, so every supported wrapped format
+  // (RFC 3394 KW, RFC 5649 KWP, and legacy 'IDKW') is at most 72 bytes.
+  if (!wrapped || wrapped_len == 0 || wrapped_len > 72) return kReturnBadArgument;
   if (int32_t r = check_key_class(static_cast<int64_t>(key_class), kReturnBadArgument)) return r;
 
   if (const uint8_t* mk = active_master_key(master_key)) {

@@ -656,6 +656,37 @@ int main() {
               unwrapped.size() == sizeof pt && memcmp(unwrapped.data(), pt, sizeof pt) == 0,
           "RFC 3394 AES-256-KW unwrap recovers exact key data");
 
+    // RFC 5649 / NIST SP 800-38F AES-256-KWP known-answer test vectors (independently verified
+    // against OpenSSL EVP_aes_256_wrap_pad via Python cryptography) covering both the
+    // single-block (<= 8 bytes plaintext) and multi-block (> 8 bytes plaintext) paths.
+    const uint8_t kwp_pt_single[7] = {0xc3, 0x7b, 0x7e, 0x64, 0x92, 0x58, 0x43};
+    const uint8_t kwp_want_single[16] = {
+        0x78, 0x06, 0x50, 0x32, 0x78, 0xf6, 0x66, 0x9d, 0xf0, 0x32, 0x3a, 0x4d, 0x00, 0xb2, 0x3f, 0x48,
+    };
+    const uint8_t kwp_pt_multi[20] = {
+        0xc3, 0x7b, 0x7e, 0x64, 0x92, 0x58, 0x43, 0x40, 0xbe, 0xd1,
+        0x22, 0x07, 0x80, 0x89, 0x41, 0x15, 0x50, 0x68, 0xf7, 0x38,
+    };
+    const uint8_t kwp_want_multi[32] = {
+        0x29, 0xb7, 0xfa, 0x19, 0x1c, 0x21, 0x65, 0x68, 0x43, 0x74, 0xee, 0xe9, 0xf7, 0x45, 0x95, 0xe2,
+        0xa4, 0x2b, 0xac, 0xe7, 0x5c, 0x42, 0x5b, 0x30, 0x53, 0xef, 0xa2, 0x6f, 0xfe, 0x1b, 0xb3, 0x2f,
+    };
+    std::vector<uint8_t> kwp_w, kwp_u;
+    check(crypto::aes256_kwp_wrap(kek, kwp_pt_single, sizeof kwp_pt_single, kwp_w) &&
+              kwp_w.size() == sizeof kwp_want_single &&
+              memcmp(kwp_w.data(), kwp_want_single, sizeof kwp_want_single) == 0 &&
+              crypto::aes256_kwp_unwrap(kek, kwp_want_single, sizeof kwp_want_single, kwp_u) &&
+              kwp_u.size() == sizeof kwp_pt_single &&
+              memcmp(kwp_u.data(), kwp_pt_single, sizeof kwp_pt_single) == 0,
+          "RFC 5649 AES-256-KWP single-block KAT matches OpenSSL expected ciphertext");
+    check(crypto::aes256_kwp_wrap(kek, kwp_pt_multi, sizeof kwp_pt_multi, kwp_w) &&
+              kwp_w.size() == sizeof kwp_want_multi &&
+              memcmp(kwp_w.data(), kwp_want_multi, sizeof kwp_want_multi) == 0 &&
+              crypto::aes256_kwp_unwrap(kek, kwp_want_multi, sizeof kwp_want_multi, kwp_u) &&
+              kwp_u.size() == sizeof kwp_pt_multi &&
+              memcmp(kwp_u.data(), kwp_pt_multi, sizeof kwp_pt_multi) == 0,
+          "RFC 5649 AES-256-KWP multi-block KAT matches OpenSSL expected ciphertext");
+
     // RFC 5649 AES-256-KWP round-trip for non-block-aligned lengths (1, 7, 8, 13 bytes)
     bool kwp_ok = true;
     for (size_t n : {size_t{1}, size_t{7}, size_t{8}, size_t{13}, size_t{20}}) {
@@ -737,6 +768,19 @@ int main() {
     other_mk[0] ^= 0xff;
     check(unwrap_key(0, 10, wrapped.data(), wrapped.size(), unwrapped, other_mk) == kReturnBadArgument,
           "unwrap_key rejects different installation master key");
+
+    // Boundary check: largest valid envelope (64B plaintext -> 72B wrapped) vs oversized (> 72B)
+    uint8_t k64[64];
+    for (size_t i = 0; i < sizeof k64; ++i) k64[i] = static_cast<uint8_t>(0x40 + i);
+    std::vector<uint8_t> w64, u64;
+    check(wrap_key(0, 10, k64, sizeof k64, w64) == kReturnSuccess && w64.size() == 72 &&
+              unwrap_key(0, 10, w64.data(), w64.size(), u64) == kReturnSuccess &&
+              u64.size() == sizeof k64 && memcmp(u64.data(), k64, sizeof k64) == 0,
+          "wrap_key/unwrap_key accepts largest valid 64B key (72B envelope)");
+    std::vector<uint8_t> oversized73(73, 0x42), oversized80(80, 0x42);
+    check(unwrap_key(0, 10, oversized73.data(), oversized73.size(), u64) == kReturnBadArgument &&
+              unwrap_key(0, 10, oversized80.data(), oversized80.size(), u64) == kReturnBadArgument,
+          "unwrap_key rejects oversized (>72B) envelopes immediately");
 
     // kKeyClassAkpu (12, with or without generation bits) rejected in both wrap and unwrap
     check(wrap_key(0, kKeyClassAkpu, k32, sizeof k32, wrapped) == kReturnNotFound,
@@ -833,6 +877,14 @@ int main() {
     check(wrap_key(0, 10, symkey.data(), symkey.size(), w1) == kReturnSuccess,
           "wrap_key succeeds with persisted home1 master key");
 
+    // Reloading same home via equivalent guest-root paths (e.g. root/.) loads identical key outside root
+    const std::string root1_dot = root1 + "/.";
+    check(init_master_key(root1_dot.c_str(), nullptr, default_random, &created) && master_key_ready() && !created,
+          "init_master_key canonicalizes root/. to same parent home outside root");
+    check(stat((root1 + "/aks.key").c_str(), &st) != 0 &&
+              unwrap_key(0, 10, w1.data(), w1.size(), u1) == kReturnSuccess && u1 == symkey,
+          "canonicalized root/. never creates aks.key inside root and unwraps home1 key");
+
     // Reloading same home loads identical key and unwraps previously wrapped key
     check(init_master_key(root1.c_str(), nullptr, default_random, &created) && master_key_ready() && !created,
           "init_master_key reloads existing aks.key without recreating");
@@ -860,6 +912,31 @@ int main() {
           "scratch mode persists key in scratch dir when home has no aks.key");
     check(stat((home3 + "/aks.key").c_str(), &st) != 0 && stat((scratch_dir + "/aks.key").c_str(), &st) == 0,
           "scratch mode does not create aks.key in home3");
+
+    // Malformed existing aks.key (e.g. accidental trailing byte) is preserved intact and refuses sealing
+    {
+      const std::string bad_home = make_home("akstest-malformed");
+      const std::string bad_root = bad_home + "/root";
+      mkdir(bad_root.c_str(), 0755);
+      const std::string bad_key_path = bad_home + "/aks.key";
+      std::vector<uint8_t> bad_bytes(33, 0x5a);
+      bad_bytes[32] = 0x0a;
+      int bfd = open(bad_key_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+      check(bfd >= 0 && write(bfd, bad_bytes.data(), bad_bytes.size()) == 33, "write 33-byte malformed aks.key");
+      if (bfd >= 0) close(bfd);
+      check(!init_master_key(bad_root.c_str()) && !master_key_ready(),
+            "malformed aks.key fails init cleanly without replacing file");
+      check(!init_master_key(bad_root.c_str(), scratch_dir.c_str()) && !master_key_ready(),
+            "malformed home aks.key also fails scratch init without ignoring file");
+      std::vector<uint8_t> after_bytes(33, 0);
+      int rfd = open(bad_key_path.c_str(), O_RDONLY | O_CLOEXEC);
+      ssize_t rn = rfd >= 0 ? read(rfd, after_bytes.data(), after_bytes.size()) : -1;
+      if (rfd >= 0) close(rfd);
+      check(rn == 33 && after_bytes == bad_bytes,
+            "malformed aks.key original bytes remain completely intact");
+      std::error_code bec;
+      std::filesystem::remove_all(bad_home, bec);
+    }
 
     // Unreadable existing aks.key (chmod 0000) is preserved and refuses sealing
     if (geteuid() != 0) {
