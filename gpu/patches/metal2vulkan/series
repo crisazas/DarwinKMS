@@ -81,3 +81,4 @@ Raster-order-groups-unordered-where-a-small-floor-ho.patch
 Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
 BGRA10_XR-blends-the-shader-s-way-where-dual-source-.patch
 Refresh-shader-API-and-runtime-records-for-small-flo.patch
+Runtime-bound-shadow-Held-lists-per-mip-level-and-co.patch
