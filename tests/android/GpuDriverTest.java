@@ -156,6 +156,10 @@ public class GpuDriverTest {
 
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        File records = ShaderPrecompile.dir(home), force = new File(records, "force");
+        File kept = new File(records, "record");
+        Files.createDirectories(records.toPath());
+        Files.createFile(kept.toPath());
         Files.write(marker.toPath(), Arrays.asList("old"));
         Files.createFile(cache.toPath());
         try {
@@ -163,6 +167,7 @@ public class GpuDriverTest {
             throw new AssertionError("invalid cache root accepted");
         } catch (java.io.IOException expected) {
             if (marker.exists()) throw new AssertionError("failed cleanup left a reusable marker");
+            if (force.exists()) throw new AssertionError("failed cleanup requested replay");
         }
         Files.delete(cache.toPath());
         File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
@@ -173,22 +178,51 @@ public class GpuDriverTest {
         Gpu.updateCaches(home, marker, java.util.Collections.emptyList(), "new", "key");
         if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new", "key")))
             throw new AssertionError("cache retry");
+        if (!force.isFile() || !kept.isFile()) throw new AssertionError("retry lost shader replay");
+        Files.delete(force.toPath());
         Files.createDirectory(rt.toPath());
         Files.createDirectory(mesa.toPath());
         Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "again", "key");
         if (!rt.exists() || !mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("again", "key")))
             throw new AssertionError("same GPU inputs lost the cache on reinstall");
+        if (force.exists()) throw new AssertionError("unchanged GPU inputs requested replay");
         Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "changed", "other");
         if (rt.exists() || mesa.exists()) throw new AssertionError("different GPU inputs kept stale cache");
+        if (!force.isFile() || !kept.isFile()) throw new AssertionError("GPU change lost shader replay");
+        Files.delete(force.toPath());
         Files.createDirectory(rt.toPath());
         Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "unknown", null);
         if (marker.exists() || rt.exists()) throw new AssertionError("unknown GPU inputs accepted");
+        if (!force.isFile()) throw new AssertionError("cache wipe without a key missed replay");
+        Files.delete(force.toPath());
+        Files.delete(kept.toPath());
+        Files.delete(records.toPath());
         Files.delete(cache.toPath());
+    }
+
+    private static void checkRenderBoxGpu() {
+        if (!Gpu.supportsRenderBoxGpu(new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES)))
+            throw new AssertionError("expected RenderBox GPU enabled on full-floor system driver");
+        Gpu.Attempt[] disabled = {
+            null,
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES),
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS),
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS),
+            new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES),
+            new Gpu.Attempt(Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES),
+            new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL),
+            new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL),
+        };
+        for (Gpu.Attempt a : disabled) {
+            if (Gpu.supportsRenderBoxGpu(a))
+                throw new AssertionError("expected RenderBox GPU disabled for " + (a == null ? "null" : a.name() + "/" + a.probe));
+        }
     }
 
     public static void main(String[] args) throws Exception {
         checkAttempts();
         checkDriverOrder();
+        checkRenderBoxGpu();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()

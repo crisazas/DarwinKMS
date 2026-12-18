@@ -20,6 +20,7 @@
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "device_id.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -55,9 +56,10 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "[--avc-decoder] [--hevc-decoder] "
+          "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
+          "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -114,6 +116,8 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
+    else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
+    else if (!strcmp(argv[i], "--av1-decoder")) avc::requested |= avc::kAv1;
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -166,11 +170,31 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if ((!strcmp(argv[i], "--keyboard") || !strcmp(argv[i], "--mouse") || !strcmp(argv[i], "--gamepad")) &&
+             i + 6 < argc) {
+      bool mouse = !strcmp(argv[i], "--mouse"), pad = !strcmp(argv[i], "--gamepad");
+      unsigned slot = atoi(argv[i + 1]);
+      if (slot >= (pad ? hostlink::kGamepads : mouse ? hostlink::kMice : hostlink::kKeyboards)) usage();
+      auto& k = (pad ? hostlink::boot_gamepads : mouse ? hostlink::boot_mice : hostlink::boot_keyboards)[slot];
+      k.vendor = atoi(argv[i + 2]);
+      k.product = atoi(argv[i + 3]);
+      k.flags = atoi(argv[i + 4]);
+      snprintf(k.uuid, sizeof k.uuid, "%s", argv[i + 5]);
+      const char* name = argv[i + 6];
+      size_t length = strnlen(name, sizeof k.name - 1);
+      while (length && (name[length] & 0xc0) == 0x80) --length;
+      memcpy(k.name, name, length);
+      k.name[length] = 0;
+      i += 6;
+    }
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
-      // takes its display's beat from its default (60 a second) or from this variable of its
-      // render server's environment; its clients learn the rate from the server.
+      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
+      // Animation takes its display's beat from its default (60 a second) or from this
+      // variable of its render server's environment; its clients learn the rate from the
+      // server. Where the screen tells when each swap was on the glass, the beat keeps this
+      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
+      // frame info).
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {
@@ -179,6 +203,9 @@ int main(int argc, char** argv) {
         proc::g_panel_env = beat;
       }
     }
+    else if (!strcmp(argv[i], "--glass-lead") && i + 1 < argc) iokit::g_glass_lead_us = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--adaptive-phase")) iokit::g_adaptive_phase = true;
+    else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
@@ -293,6 +320,9 @@ int main(int argc, char** argv) {
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
+  // (not a --scratch run or a single program beside a running guest, whose volumes they are).
+  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report

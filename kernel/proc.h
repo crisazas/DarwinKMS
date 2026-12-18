@@ -12,6 +12,8 @@
 #include "cred.h"
 #include "trap.h"
 
+struct rusage;
+
 namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
@@ -54,9 +56,9 @@ uint32_t watch_signal(int32_t dsig);
 // process table lock. Writes the stored path to `canonical_out` when non-null.
 void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
 
-// Reads and validates the guest _posix_spawnattr prefix (16 bytes) via trap::copy_in.
-// Returns 0 when attr_size is 0 or 16 readable guest bytes are copied into `out`.
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
+// Read the 16-byte _posix_spawnattr prefix and the process type if present.
+// A zero size ignores attr. An absent type is zero, preserving the inherited type.
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type);
 
 // Resolves the executable path for posix_spawn, copying and validating guest
 // _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
@@ -83,7 +85,16 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
+// Whether this process was spawned as an app: the process type of its spawn attributes
+// (psa_apptype, POSIX_SPAWN_PROC_TYPE_APP_DEFAULT or _APP_TAL), which a spawn that names none
+// keeps from the process before it, as XNU keeps a task's. XNU starts such a process's main
+// thread at user-interactive QoS; a daemon's at the legacy class.
+bool spawned_as_app();
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
+// execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
+// process becomes that program, with a plain environment (PATH) and the added strings
+// guest_env gives it.
+[[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
@@ -308,6 +319,9 @@ void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
+// layout). ikernel's own helper processes are not among them.
+void children_usage(struct rusage* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
