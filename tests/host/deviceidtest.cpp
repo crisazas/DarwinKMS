@@ -124,7 +124,6 @@ int main() {
   bool created = true;
   device_id::init(&created);
   check(!device_id::active() && !created, "bare root without /private/var stays inactive");
-  check(is_uuid_v4(device_id::boot_session_uuid()), "boot_session_uuid is valid v4 even on bare root");
 
   // 3. Root with /private/var generates, persists, and touches /private/xarts/<uuid>.gl.
   std::string root1 = make_temp_dir("deviceid-root1");
@@ -142,7 +141,6 @@ int main() {
   uint64_t ecid1 = device_id::ecid();
   uint8_t wifi1[6];
   memcpy(wifi1, device_id::mac_wifi(), 6);
-  std::string boot1 = device_id::boot_session_uuid();
 
   struct stat st{};
   check(stat((root1 + "/private/var/db/idroid/device-identity").c_str(), &st) == 0 && (st.st_mode & 0777) == 0644,
@@ -150,15 +148,13 @@ int main() {
   check(stat((root1 + "/private/xarts/" + uuid1 + ".gl").c_str(), &st) == 0,
         "matching xART gigalocker created");
 
-  // Reloading on the same root keeps the exact identity and rotates kern.bootsessionuuid.
+  // Reloading on the same root keeps the exact identity.
   device_id::reset_for_test();
   device_id::init(&created);
   check(device_id::active() && !created, "second boot loads existing identity without recreating");
   check(serial1 == device_id::serial() && mlb1 == device_id::mlb() && uuid1 == device_id::uuid_str() &&
             ecid1 == device_id::ecid() && memcmp(wifi1, device_id::mac_wifi(), 6) == 0,
         "identity persisted identically across boots");
-  check(is_uuid_v4(device_id::boot_session_uuid()) && boot1 != device_id::boot_session_uuid(),
-        "kern.bootsessionuuid rotates per boot");
 
   // 4. Separate installation root gets a distinct identity.
   std::string root2 = make_temp_dir("deviceid-root2");

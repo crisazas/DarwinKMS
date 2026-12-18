@@ -43,7 +43,6 @@ constexpr uint8_t kFallbackMacEth[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x03};
 Data g_data;
 bool g_active = false;
 bool g_read_failed = false;
-char g_boot_uuid[37] = {};
 
 bool fill_random(uint8_t* dst, size_t len) {
   size_t done = 0;
@@ -249,14 +248,6 @@ void ensure_xart_gigalocker(const char* uuid) {
   }
 }
 
-void ensure_boot_uuid() {
-  if (g_boot_uuid[0]) return;
-  uint8_t b[16] = {};
-  if (!generate_uuid_v4(b, g_boot_uuid)) {
-    snprintf(g_boot_uuid, sizeof g_boot_uuid, "6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10");
-  }
-}
-
 }  // namespace
 
 bool generate(Data* out) {
@@ -418,10 +409,6 @@ void init(bool* created) {
   g_read_failed = false;
   g_data = Data{};
 
-  // Always generate a fresh per-boot session UUID once before the first fork.
-  g_boot_uuid[0] = '\0';
-  ensure_boot_uuid();
-
   char hp[path::kMax];
   if (path::resolve(kRelPath, true, hp) != 0) return;
 
@@ -530,7 +517,6 @@ void reset_for_test() {
   g_active = false;
   g_read_failed = false;
   g_data = Data{};
-  g_boot_uuid[0] = '\0';
 }
 
 bool active() { return g_active; }
@@ -555,10 +541,5 @@ uint64_t ecid() { return g_active ? g_data.ecid : 0x001A2B3C4D5E6F70ULL; }
 const uint8_t* mac_wifi() { return g_active ? g_data.mac_wifi : kFallbackMacWifi; }
 const uint8_t* mac_bt() { return g_active ? g_data.mac_bt : kFallbackMacBt; }
 const uint8_t* mac_eth() { return g_active ? g_data.mac_eth : kFallbackMacEth; }
-
-const char* boot_session_uuid() {
-  ensure_boot_uuid();
-  return g_boot_uuid;
-}
 
 }  // namespace idroid::device_id

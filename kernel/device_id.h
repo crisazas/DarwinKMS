@@ -3,8 +3,7 @@
 // Per-installation device identity persisted on the writable Data volume
 // (/private/var/db/idroid/device-identity) and shared by every kernel consumer:
 // IOKit / DeviceTree (serial, MLB, IOPlatformUUID, unique-chip-id, MAC addresses),
-// gethostuuid(), network interface link addresses (en0), and per-boot
-// kern.bootsessionuuid.
+// gethostuuid(), and network interface link addresses (en0).
 #pragma once
 
 #include <cstddef>
@@ -26,8 +25,8 @@ struct Data {
 // Loads <root>/private/var/db/idroid/device-identity, generating and atomically persisting
 // a fresh clean-room identity if absent or confirmed malformed (only when <root>/private/var
 // exists). Filesystem read/write failures preserve any existing file and keep the legacy
-// fallback inactive rather than activating an unpersisted temporary identity. Also generates
-// a fresh per-boot kern.bootsessionuuid. Call once at startup before the first fork.
+// fallback inactive rather than activating an unpersisted temporary identity. Call once at
+// startup before the first fork.
 void init(bool* created = nullptr);
 
 // Invalidates MobileGestalt's on-disk cache when the active persisted identity differs from
@@ -56,9 +55,6 @@ uint64_t ecid();
 const uint8_t* mac_wifi();
 const uint8_t* mac_bt();
 const uint8_t* mac_eth();
-
-// Per-boot random RFC 4122 v4 UUID for kern.bootsessionuuid.
-const char* boot_session_uuid();
 
 // Pure parsing / formatting helpers exposed for host unit tests.
 bool parse(const char* text, size_t len, Data* out);
