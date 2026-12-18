@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 03:51:25 -0600
+Subject: [PATCH] Runtime: bound shadow Held lists per mip level and coalesce
+ mip barriers
+
+Building's cross-pass shadow reuse (shadow_clean) and Held::areas both insert entries through shadow::keep(), which previously enforced HELD = 8 globally across all mip levels. On mipmapped textures with more than 8 levels (such as 9-12 mip Core Animation Liquid Glass blur textures like 448x128 or 512x256), inserting smaller mips in pass 1 evicted mip 0 from both Held::areas and Building::shadow_clean, forcing subsequent draws and downsample passes to re-copy mip 0.
+
+In addition, shadow_copies emitted one VkImageMemoryBarrier2 per mip level when transitioning the source image and shadow image to/from transfer layouts (34 image barriers on a 9-mip pass).
+
+Bound keep() and add() to HELD = 8 per mip level rather than globally, and add shadow::coalesce_ranges() to merge adjacent mip levels with matching layer spans into single VkImageMemoryBarrier2 subresource ranges.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 29 ++++---
+ crates/metal2vulkan-runtime/src/shadow.rs     | 81 ++++++++++++-------
+ .../metal2vulkan-runtime/src/tests/shadow.rs  | 58 +++++++++++++
+ 3 files changed, 131 insertions(+), 37 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e6d3575e7d11bbee72e631bc26ef190587e28f9f..edda63aea12fa72e3649cacb22cd4d9b3a315d68 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3624,12 +3624,14 @@ impl RenderCommandEncoder {
+                 continue;
+             }
+             let areas: Vec<Area> = plan.iter().map(|copy| copy.area).collect();
+-            let range = |(level, [first, end]): (u32, [u32; 2])| vk::ImageSubresourceRange {
+-                aspect_mask: s.aspects,
+-                base_mip_level: level,
+-                level_count: 1,
+-                base_array_layer: first,
+-                layer_count: end - first,
++            let range = |([first_level, end_level], [first, end]): ([u32; 2], [u32; 2])| {
++                vk::ImageSubresourceRange {
++                    aspect_mask: s.aspects,
++                    base_mip_level: first_level,
++                    level_count: end_level - first_level,
++                    base_array_layer: first,
++                    layer_count: end - first,
++                }
+             };
+             let (level, layer) = s.rendered;
+             // At the pass's first draw, the level and layer it cleared holds only its clear
+@@ -3637,7 +3639,11 @@ impl RenderCommandEncoder {
+             let clear = (s.cleared)
+                 .filter(|_| untouched && shadow::clears(&areas, s.rendered, render_area));
+             if let Some(color) = clear {
+-                clears.push((s.shadow, color, range((level, [layer, layer + 1]))));
++                clears.push((
++                    s.shadow,
++                    color,
++                    range(([level, level + 1], [layer, layer + 1])),
++                ));
+             }
+             // What is copied: what reaches no level and layer the clear writes.
+             let left = |copy: &&Planned| clear.is_none() || !copy.area.reaches(s.rendered);
+@@ -3646,15 +3652,18 @@ impl RenderCommandEncoder {
+             let (rendered, rest) = shadow::parted(&sources, s.rendered);
+             if rendered {
+                 loaded |= !self.begun && self.pass.clears(s.image);
+-                let at = range((level, [layer, layer + 1]));
++                let at = range(([level, level + 1], [layer, layer + 1]));
+                 away.push(layout_barrier(s.image, at, s.layout, source));
+                 back.push(layout_barrier(s.image, at, source, s.layout));
+             }
+-            for at in rest.into_iter().map(range) {
++            for at in shadow::coalesce_ranges(&rest).into_iter().map(range) {
+                 away.push(layout_barrier(s.image, at, s.home, source));
+                 back.push(layout_barrier(s.image, at, source, s.home));
+             }
+-            for at in shadow::ranges(&areas).into_iter().map(range) {
++            for at in shadow::coalesce_ranges(&shadow::ranges(&areas))
++                .into_iter()
++                .map(range)
++            {
+                 away.push(layout_barrier(s.shadow, at, read_only, destination));
+                 back.push(layout_barrier(s.shadow, at, destination, read_only));
+             }
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index da5f194f5e077414e904b4349ea6722a48fde49b..cfc8a13fbfaf8184f04c427fc01cbda1edeb70bb 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -24,9 +24,10 @@
+ //! copy of the runtime's inside the pass, or an end of the rendering where the pass resolves into
+ //! the image), the barrier leaves the shadow holding nothing ([`Held::written`]), so the next draw
+ //! that reads the image copies all it reads again. The rendered areas and those out of date are
+-//! each at most [`HELD`]; past them, the one area bounding them stands for them. So are the areas
+-//! brought up to date since the barrier; past them the oldest is forgotten, which may cost a later
+-//! read a copy, never a stale texel.
++//! each at most [`HELD`] per mip level; past them, the one area bounding that level's stands for
++//! them. So are the areas held and those brought up to date since the barrier; past them on a
++//! level the oldest of that level is forgotten, which may cost a later read a copy, never a stale
++//! texel.
+ //!
+ //! A draw's copies into one shadow are the regions of one `vkCmdCopyImage`, which share no texel:
+ //! where two would, the area bounding both stands for them.
+@@ -45,10 +46,11 @@
+ //! The copies' bytes are counted by read (at the fragment's own pixel, or all a texture reaches)
+ //! and by when they come ([`Moment`]).
+ 
+-/// The most areas each list of a shadow's [`Held`] keeps: past them it forgets the oldest it
+-/// holds, which a later read copies again, and the oldest brought up to date since the barrier,
+-/// which a later read may copy again, and the one area bounding the areas rendered, or out of
+-/// date, stands for them.
++/// The most areas per mip level each list of a shadow's [`Held`] (and the command buffer's
++/// cross-pass clean shadow list) keeps: past them it forgets the oldest of that level it holds,
++/// which a later read copies again, and the oldest of that level brought up to date since the
++/// barrier, which a later read may copy again, and the one area bounding the areas rendered, or
++/// out of date, on that level stands for them.
+ const HELD: usize = 8;
+ 
+ /// A box of an image's texels: one level, a range of its layers, and a rectangle of the level,
+@@ -221,6 +223,21 @@ pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
+     joined
+ }
+ 
++/// Coalesces sorted `(level, layers)` subresource ranges whose mip levels are adjacent and whose
++/// layer spans match, so one barrier moves a contiguous mip range at once.
++pub(crate) fn coalesce_ranges(ranges: &[(u32, [u32; 2])]) -> Vec<([u32; 2], [u32; 2])> {
++    let mut out: Vec<([u32; 2], [u32; 2])> = Vec::with_capacity(ranges.len());
++    for &(level, layers) in ranges {
++        match out.last_mut() {
++            Some((levels, span)) if *span == layers && levels[1] == level => {
++                levels[1] = level + 1;
++            }
++            _ => out.push(([level, level + 1], layers)),
++        }
++    }
++    out
++}
++
+ /// `ranges` parted at the rendered `level` and `layer`: whether one of them holds it, and the
+ /// rest of them without it, which lie at home.
+ pub(crate) fn parted(
+@@ -304,13 +321,14 @@ pub(crate) struct Planned {
+     pub(crate) moment: Moment,
+ }
+ 
+-/// What a shadow holds of its image since the pass's first copy into it, and what of that the
+-/// pass's draws left out of date: areas it holds, each copied whole, at most [`HELD`] of them; the
+-/// areas the draws rendered since the last memory barrier, and those barriers left out of date in
+-/// what it holds, each at most [`HELD`] areas of the rendered level and layer; the areas copies
+-/// brought up to date since the last barrier, at most [`HELD`]; whether a draw since the barrier
+-/// may have written the image other than as its attachment; and, for the copies' counters,
+-/// whether a barrier left it holding nothing since it last held something.
++/// What a shadow holds of its image since the pass's first copy into it (seeded from earlier
++/// passes' clean subresources), and what of that the pass's draws left out of date: areas it
++/// holds, each copied whole, at most [`HELD`] per mip level; the areas the draws rendered since
++/// the last memory barrier, and those barriers left out of date in what it holds, each at most
++/// [`HELD`] areas per mip level; the areas copies brought up to date since the last barrier, at
++/// most [`HELD`] per mip level; whether a draw since the barrier may have written the image other
++/// than as its attachment; and, for the copies' counters, whether a barrier left it holding
++/// nothing since it last held something.
+ #[derive(Debug, Default)]
+ pub(crate) struct Held {
+     areas: Vec<Area>,
+@@ -446,12 +464,15 @@ impl Held {
+     }
+ }
+ 
+-/// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] the
+-/// oldest, which only forgets what is held.
++/// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] on the
++/// same mip level the oldest of that level goes, which only forgets what is held without evicting
++/// other mip levels of a mipmapped texture.
+ pub(crate) fn keep(areas: &mut Vec<Area>, area: Area) {
+     areas.retain(|held| !area.contains(held));
+-    if areas.len() == HELD {
+-        areas.remove(0);
++    if areas.iter().filter(|held| held.level == area.level).count() == HELD {
++        if let Some(oldest) = areas.iter().position(|held| held.level == area.level) {
++            areas.remove(oldest);
++        }
+     }
+     areas.push(area);
+ }
+@@ -473,19 +494,25 @@ fn join(copies: &mut Vec<Planned>, mut copy: Planned) {
+     copies.push(copy);
+ }
+ 
+-/// `area` into `areas`, areas of one level and layer: nothing where one of them holds it, else
+-/// those it holds go; past [`HELD`], the one area bounding them all stands for them.
++/// `area` into `areas`: nothing where one of them holds it, else those it holds go; past [`HELD`]
++/// on the same mip level, the one area bounding all entries of that level stands for them.
+ fn add(areas: &mut Vec<Area>, area: Area) {
+     if areas.iter().any(|held| held.contains(&area)) {
+         return;
+     }
+     areas.retain(|held| !area.contains(held));
+-    match areas.len() == HELD {
+-        true => {
+-            let bound = areas.iter().fold(area, |bound, held| bound.bound(held));
+-            areas.clear();
+-            areas.push(bound);
+-        }
+-        false => areas.push(area),
++    if areas.iter().filter(|held| held.level == area.level).count() == HELD {
++        let mut bound = area;
++        areas.retain(|held| {
++            if held.level == area.level {
++                bound = bound.bound(held);
++                false
++            } else {
++                true
++            }
++        });
++        areas.push(bound);
++    } else {
++        areas.push(area);
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..5e224e27335ccf26717485d5792660d625e16661 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -692,3 +692,61 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
+         144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
+     );
+ }
++
++#[test]
++fn deep_mipmap_chain_preserves_base_level_in_held_and_clean_cache() {
++    // A 10-mip texture (512 x 256) exceeds the per-level HELD cap of 8: keeping HELD per mip
++    // level prevents pass 1 from evicting mip 0 from either Held::areas (which would re-copy mip 0
++    // on a second draw in pass 1) or Building's clean list (which would re-copy mip 0 on passes
++    // 2..=4).
++    let pyramid = whole(0, 10, 0, 1, [512, 256]);
++    let reads: Vec<(Area, bool)> = pyramid.iter().map(|&area| (area, false)).collect();
++    let mut clean: Vec<Area> = Vec::new();
++    for level in 1..=4u32 {
++        clean.retain(|area| area.level != level);
++        let mut held = Held::seeded(&clean);
++        let planned = held.plan(&reads);
++        let planned_levels: Vec<u32> = planned.iter().map(|c| c.area.level).collect();
++        if level == 1 {
++            assert_eq!(planned_levels, (0..10u32).collect::<Vec<_>>());
++        } else {
++            assert_eq!(planned_levels, vec![level - 1, level]);
++        }
++        // A second draw in the same pass reading the full 10-mip pyramid must copy nothing.
++        assert!(held.plan(&reads).is_empty());
++        for c in &planned {
++            if c.area.level != level {
++                crate::shadow::keep(&mut clean, c.area);
++            }
++        }
++    }
++    // Same-level eviction at HELD = 8 still drops the oldest area on that level without touching
++    // other mip levels.
++    let mut held = Held::default();
++    let mip1 = pyramid[1];
++    assert_eq!(plan(&mut held, &[mip1]), vec![mip1]);
++    for i in 0..9u32 {
++        let tile = rect([i * 4, i * 4 + 2], [0, 2]);
++        assert_eq!(plan(&mut held, &[tile]), vec![tile]);
++    }
++    assert_eq!(plan(&mut held, &[mip1]), Vec::<Area>::new());
++    assert_eq!(plan(&mut held, &[rect([0, 2], [0, 2])]), vec![rect([0, 2], [0, 2])]);
++}
++
++#[test]
++fn coalesce_ranges_merges_adjacent_mips_with_same_layers() {
++    let levels = whole(0, 9, 0, 1, [448, 128]);
++    let r = ranges(&levels);
++    assert_eq!(crate::shadow::coalesce_ranges(&r), vec![([0, 9], [0, 1])]);
++    let (rendered, rest) = parted(&r, (1, 0));
++    assert!(rendered);
++    assert_eq!(
++        crate::shadow::coalesce_ranges(&rest),
++        vec![([0, 1], [0, 1]), ([2, 9], [0, 1])]
++    );
++    // Different layer spans do not coalesce across mip levels.
++    assert_eq!(
++        crate::shadow::coalesce_ranges(&[(0, [0, 1]), (1, [0, 2]), (2, [0, 2])]),
++        vec![([0, 1], [0, 1]), ([1, 3], [0, 2])]
++    );
++}
