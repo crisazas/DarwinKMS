@@ -1,0 +1,20 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_identity">Device identity</string>
+    <string name="settings_identity_pending">New identity pending (next boot)</string>
+    <string name="settings_identity_help">Each installation uses its own serial number, MLB, platform UUID, ECID, and MAC addresses stored in its Data volume. Regenerating creates fresh identifiers on the next boot without removing your files, apps, or Keychain.</string>
+    <string name="settings_identity_detail">Regenerating replaces the serial number, MLB, platform UUID, ECID, and MAC addresses for %1$s on the next boot, and clears any custom serial number override. Your files, apps, and Keychain are kept.</string>
+    <string name="settings_identity_detail_mac">Regenerating replaces the serial number, MLB, platform UUID, ECID, and MAC addresses for %1$s on the next boot, and clears any custom serial number override. Your files, apps, and Keychain are kept. Per-host system preferences tied to the platform UUID may reset to their defaults.</string>
+    <string name="settings_identity_field_serial">Serial</string>
+    <string name="settings_identity_field_serial_custom">%1$s (custom override)</string>
+    <string name="settings_identity_field_mlb">MLB</string>
+    <string name="settings_identity_field_uuid">Platform UUID</string>
+    <string name="settings_identity_field_ecid">ECID</string>
+    <string name="settings_identity_field_mac">Wi-Fi MAC</string>
+    <string name="settings_identity_regenerate">Regenerate</string>
+    <string name="settings_identity_saved">Device identity reset. Restart %1$s to generate new identifiers.</string>
+    <string name="settings_identity_failed">Could not reset the device identity: %1$s</string>
+    <string name="settings_identity_busy">Finish the active download or installation before regenerating the device identity.</string>
+    <string name="settings_identity_restart">Restart %1$s now?</string>
+    <string name="settings_identity_restart_detail">A new device identity will be generated on the next boot. Restarting %1$s powers off the running session.</string>
+</resources>

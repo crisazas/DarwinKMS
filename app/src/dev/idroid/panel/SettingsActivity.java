@@ -727,6 +727,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
+        else if (titleRes == R.string.settings_identity) summaryRes = R.string.settings_identity_help;
         else if (titleRes == R.string.settings_sileo) summaryRes = R.string.settings_sileo_detail;
         else if (titleRes == R.string.settings_tweaks) summaryRes = R.string.settings_tweaks_detail;
         else if (titleRes == R.string.settings_mac_keyboard_button)
@@ -792,6 +793,11 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_serial,
                 "serial number device id 序列号 设备标识", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
+        if (current.installed(this) && Kernel.hasDeviceIdentityArea(this)) {
+            indexSetting(R.string.settings_identity,
+                    "device identity uuid ecid mac mlb regenerate reset 设备标识 身份 重置 重新生成", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+        }
         indexSetting(R.string.settings_download_connections,
                 "download connection firmware parallel 下载 连接数 固件 并行", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
@@ -1272,6 +1278,14 @@ public final class SettingsActivity extends Activity {
                 ? customSerial
                 : getString(R.string.settings_serial_default, Kernel.defaultSerial(this));
         row(g, getString(R.string.settings_serial), serialDetail, v -> editSerial());
+        if (current.installed(this) && Kernel.hasDeviceIdentityArea(this)) {
+            DeviceIdentity.Info identity = Kernel.deviceIdentity(this);
+            String identityDetail = identity != null
+                    ? identity.uuid
+                    : getString(R.string.settings_identity_pending);
+            ui.row(g, getString(R.string.settings_identity), identityDetail,
+                    R.string.settings_identity_help, v -> showDeviceIdentity());
+        }
         ui.row(g, getString(R.string.settings_download_connections),
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
@@ -2031,22 +2045,160 @@ public final class SettingsActivity extends Activity {
     }
 
     private void offerSerialRestart(String system) {
+        offerGuestRestart(
+                getString(R.string.settings_serial_restart, system),
+                getString(R.string.settings_serial_restart_detail, system));
+    }
+
+    /** Shows the current per-installation device identity and lets the user regenerate it. */
+    private void showDeviceIdentity() {
+        Device current = Device.current(this);
+        String system = current.system;
+        DeviceIdentity.Info info = Kernel.deviceIdentity(this);
+        String customSerial = Kernel.serial(this);
+        boolean canReset = info != null || Kernel.hasDeviceIdentityFile(this) || customSerial != null;
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        int detailRes = current == Device.MAC
+                ? R.string.settings_identity_detail_mac
+                : R.string.settings_identity_detail;
+        TextView helper = new TextView(this);
+        helper.setText(getString(detailRes, system));
+        helper.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        helper.setTextColor(GREY);
+        helper.setGravity(Gravity.CENTER);
+        helper.setLineSpacing(dp(2), 1.15f);
+        content.addView(helper, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(getColor(R.color.dialog_input_fill));
+        cardBg.setCornerRadius(dp(14));
+        cardBg.setStroke(Math.max(1, dp(1)), getColor(R.color.glass_line));
+        card.setBackground(cardBg);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        if (info != null) {
+            String serialValue = customSerial != null
+                    ? getString(R.string.settings_identity_field_serial_custom, customSerial)
+                    : info.serial;
+            addIdentityRow(card, getString(R.string.settings_identity_field_serial), serialValue, false);
+            addIdentityRow(card, getString(R.string.settings_identity_field_mlb), info.mlb, true);
+            addIdentityRow(card, getString(R.string.settings_identity_field_uuid), info.uuid, true);
+            addIdentityRow(card, getString(R.string.settings_identity_field_ecid), info.ecid, true);
+            addIdentityRow(card, getString(R.string.settings_identity_field_mac), info.macWifi, true);
+        } else {
+            TextView pending = new TextView(this);
+            pending.setText(R.string.settings_identity_pending);
+            pending.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            pending.setTextColor(GREY);
+            pending.setGravity(Gravity.CENTER);
+            card.addView(pending, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            if (customSerial != null) {
+                addIdentityRow(card, getString(R.string.settings_identity_field_serial),
+                        getString(R.string.settings_identity_field_serial_custom, customSerial), true);
+            }
+        }
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(14);
+        content.addView(card, clp);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(content);
+
+        if (canReset) {
+            Dialogs.danger(Dialogs.builder(this)
+                    .setTitle(R.string.settings_identity)
+                    .setView(scroll)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.settings_identity_regenerate, (dialog, which) -> {
+                        if (DownloadService.running() || Installer.busy()) {
+                            android.widget.Toast.makeText(this, R.string.settings_identity_busy,
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        try {
+                            Kernel.resetDeviceIdentity(this);
+                        } catch (IOException e) {
+                            android.widget.Toast.makeText(this,
+                                    getString(R.string.settings_identity_failed, String.valueOf(e.getMessage())),
+                                    android.widget.Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        render();
+                        if (Kernel.hasFirmware(this)) {
+                            offerGuestRestart(
+                                    getString(R.string.settings_identity_restart, system),
+                                    getString(R.string.settings_identity_restart_detail, system));
+                        } else {
+                            android.widget.Toast.makeText(this, getString(R.string.settings_identity_saved, system),
+                                    android.widget.Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .show());
+        } else if (Kernel.hasFirmware(this) && !DownloadService.running() && !Installer.busy()) {
+            Dialogs.danger(Dialogs.builder(this)
+                    .setTitle(R.string.settings_identity)
+                    .setView(scroll)
+                    .setNegativeButton(R.string.update_later, null)
+                    .setPositiveButton(R.string.settings_serial_restart_now, (dialog, which) -> restartGuestNow())
+                    .show());
+        } else {
+            Dialogs.builder(this)
+                    .setTitle(R.string.settings_identity)
+                    .setView(scroll)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show();
+        }
+    }
+
+    private void addIdentityRow(LinearLayout parent, String label, String value, boolean topGap) {
+        TextView k = new TextView(this);
+        k.setText(label);
+        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        k.setTextColor(GREY);
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (topGap) klp.topMargin = dp(8);
+        parent.addView(k, klp);
+
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTypeface(Typeface.MONOSPACE);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        v.setTextColor(WHITE);
+        v.setTextIsSelectable(true);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = dp(2);
+        parent.addView(v, vlp);
+    }
+
+    private void restartGuestNow() {
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            Kernel.restart(app);
+            runOnUiThread(() -> {
+                startActivity(new android.content.Intent(app, MainActivity.class)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                finish();
+            });
+        }, "restart guest").start();
+    }
+
+    private void offerGuestRestart(String title, String detail) {
         Dialogs.danger(Dialogs.builder(this)
-                .setTitle(getString(R.string.settings_serial_restart, system))
-                .setMessage(getString(R.string.settings_serial_restart_detail, system))
+                .setTitle(title)
+                .setMessage(detail)
                 .setNegativeButton(R.string.update_later, null)
-                .setPositiveButton(R.string.settings_serial_restart_now, (dialog, which) -> {
-                    final android.content.Context app = getApplicationContext();
-                    new Thread(() -> {
-                        Kernel.restart(app);
-                        runOnUiThread(() -> {
-                            startActivity(new android.content.Intent(app, MainActivity.class)
-                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                            finish();
-                        });
-                    }, "restart guest").start();
-                })
+                .setPositiveButton(R.string.settings_serial_restart_now, (dialog, which) -> restartGuestNow())
                 .show());
     }
 

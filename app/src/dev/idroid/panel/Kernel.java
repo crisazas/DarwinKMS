@@ -26,7 +26,6 @@ final class Kernel {
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
-    private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
     static final int MAX_SERIAL_LENGTH = 32;
     private static final String SERIAL_FIRST = "CDFGHJKMNP";
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
@@ -837,15 +836,35 @@ final class Kernel {
         return isValidSerial(s) ? s : null;
     }
 
+    /** The persisted per-installation device identity for the current device, or null if absent. */
+    static DeviceIdentity.Info deviceIdentity(Context c) {
+        return DeviceIdentity.read(new File(home(c), "root"));
+    }
+
+    /** True when the current device root has a Data volume that supports persisted device identity. */
+    static boolean hasDeviceIdentityArea(Context c) {
+        return DeviceIdentity.hasDataVolume(new File(home(c), "root"));
+    }
+
+    /** True when the current device root has an on-disk device-identity file (valid or malformed). */
+    static boolean hasDeviceIdentityFile(Context c) {
+        return DeviceIdentity.hasIdentityFile(new File(home(c), "root"));
+    }
+
+    /**
+     * Resets the persisted device identity and any manual serial override for the current device
+     * so ikernel generates fresh identifiers on the next boot, and clears MobileGestalt caches.
+     */
+    static void resetDeviceIdentity(Context c) throws IOException {
+        File home = home(c);
+        DeviceIdentity.reset(home);
+        clearMobileGestaltCache(new File(home, "root"));
+    }
+
     /** Reads the persisted per-installation serial from the root's Data volume, or null if absent. */
     static String readDeviceIdentitySerial(File root) {
-        if (root == null) return null;
-        for (String line : lines(new File(root, DEVICE_IDENTITY_PATH))) {
-            if (!line.startsWith("serial=")) continue;
-            String value = line.substring("serial=".length()).trim().toUpperCase(java.util.Locale.US);
-            return isValidSerial(value) ? value : null;
-        }
-        return null;
+        DeviceIdentity.Info info = DeviceIdentity.read(root);
+        return info != null && isValidSerial(info.serial) ? info.serial : null;
     }
 
     /** Default serial number for the current installation (persisted in device-identity, or legacy fallback). */
