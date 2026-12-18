@@ -83,3 +83,4 @@ BGRA10_XR-blends-the-shader-s-way-where-dual-source-.patch
 Refresh-shader-API-and-runtime-records-for-small-flo.patch
 Support-linear-padded-ten-bit-photo-planes-at-textur.patch
 A-colour-read-in-place-and-not-returned-is-stored-as.patch
+Runtime-discard-Memoryless-MSAA-source-attachments-o.patch
