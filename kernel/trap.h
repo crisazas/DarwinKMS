@@ -125,6 +125,10 @@ AuditIdentity audit_identity_of_pid(int32_t pid);
 // moves the owner and the owner moves the group to one of its own. 0 or an errno.
 int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 
+// POSIX named semaphores (bsd_fs.cpp).
+Sys named_sem_open(const char* name, int oflag, uint32_t value);
+Sys named_sem_unlink(const char* name);
+
 const char* bsd_name(int num);
 const char* mach_name(int num);
 

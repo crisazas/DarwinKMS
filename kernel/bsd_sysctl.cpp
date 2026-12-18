@@ -10,6 +10,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <pthread.h>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -89,6 +90,7 @@ const Entry kEntries[] = {
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
     {"kern.maxproc", {1, 6}, [] { return i32(2000); }},
     {"kern.maxfiles", {1, 7}, [] { return i32(150000); }},
+    {"kern.ipc.maxsockbuf", {0}, [] { return i32(d::kSbMax); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
@@ -388,8 +390,23 @@ constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 // Whether this process's program may read net.idroid.location: its signature carries
 // sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
 bool location_reader() {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   static char checked[sizeof g_exe_path];
   static bool allowed;
+  static bool atfork_registered = []() {
+    pthread_atfork(nullptr, nullptr, []() {
+      pthread_mutex_init(&mu, nullptr);
+      checked[0] = 0;
+      allowed = false;
+    });
+    return true;
+  }();
+  (void)atfork_registered;
+  pthread_mutex_lock(&mu);
+  struct Unlock {
+    pthread_mutex_t* m;
+    ~Unlock() { pthread_mutex_unlock(m); }
+  } guard{&mu};
   if (strcmp(checked, g_exe_path) != 0) {
     char value[8];
     allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
@@ -550,13 +567,14 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   if (pid <= 0 || !proc::info_of_pid(pid, &info) || info.exited) return Sys::fail(d::EINVAL_);
   const proc::Cred& caller = proc::cred();
   if (caller.euid != 0 && info.cred.euid != caller.euid) return Sys::fail(d::EINVAL_);
-  char data[4 + path::kMax * 2 + 1] = {};
+  char data[4 + path::kMax * 2 + 1];
   if (!proc::path_of(pid, data + 4, path::kMax)) return Sys::fail(d::EINVAL_);
   int32_t argc = 1;
   memcpy(data, &argc, sizeof argc);
   size_t len = strlen(data + 4) + 1;
   memcpy(data + 4 + len, data + 4, len);
   uint64_t size = 4 + 2 * len + 1;
+  data[size - 1] = 0;
   if (!oldp) return copy_out(oldlenp, &size, sizeof size) ? Sys::ok() : Sys::fail(d::EFAULT_);
   uint64_t out_len = cap < size ? cap : size;
   if (!copy_out(oldp, data, out_len)) return Sys::fail(d::EFAULT_);

@@ -320,5 +320,5 @@ int main(int argc, char** argv) {
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];
   gargv[gargc] = nullptr;
-  proc::exec_image(program, gargv, envs);
+  proc::exec_image(program, program, gargv, envs);
 }

@@ -22,12 +22,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <thread>
 
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
@@ -37,6 +39,7 @@
 #include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
@@ -675,6 +678,92 @@ static void rights_control_truncation() {
   close(pipefd[0]); close(pipefd[1]); close(pair[0]); close(pair[1]);
 }
 
+// SO_SNDBUF and SO_RCVBUF read back as they were set, up to the firmware's
+// kern.ipc.maxsockbuf (8 MiB), where Linux reads back twice what it kept. The sizes are the
+// socket's: a duplicate shares them, however many other sockets set theirs, and a socket made
+// later on the same descriptor number starts with the host's.
+static void socket_buffer_sizes() {
+  constexpr uint64_t kSndBuf = 0x1001, kRcvBuf = 0x1002;
+  constexpr int32_t kSbMax = 8 * 1024 * 1024;
+  // Each thread its own guest buffer (value at +0, length at +8).
+  auto set = [](int fd, uint64_t opt, int32_t v, size_t buf = kData) {
+    *P<int32_t>(buf) = v;
+    return call(B_setsockopt, {static_cast<uint64_t>(fd), 0xffff, opt, G(buf), 4}).err;
+  };
+  auto get = [](int fd, uint64_t opt, size_t buf = kData) -> int64_t {
+    *P<uint32_t>(buf + 8) = 4;
+    *P<int32_t>(buf) = -1;
+    auto r = call(B_getsockopt, {static_cast<uint64_t>(fd), 0xffff, opt, G(buf), G(buf + 8)});
+    return r.err ? -static_cast<int64_t>(r.err) : *P<int32_t>(buf);
+  };
+  int u = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  check("SO_RCVBUF INT_MAX reads back kern.ipc.maxsockbuf (8 MiB)",
+        u >= 0 && set(u, kRcvBuf, INT32_MAX) == 0 && get(u, kRcvBuf) == kSbMax);
+  check("SO_SNDBUF 50000 reads back 50000, SO_RCVBUF unchanged",
+        set(u, kSndBuf, 50000) == 0 && get(u, kSndBuf) == 50000 && get(u, kRcvBuf) == kSbMax);
+  check("SO_RCVBUF 0 is EINVAL and changes nothing",
+        set(u, kRcvBuf, 0) == darwin::EINVAL_ && get(u, kRcvBuf) == kSbMax);
+  int alias = dup(u);
+  trap::necp_duplicated(u, alias);
+  check("a duplicate reads the sizes", get(alias, kRcvBuf) == kSbMax && get(alias, kSndBuf) == 50000);
+  check("a size set through the duplicate reads back on the original",
+        set(alias, kRcvBuf, 70000) == 0 && get(u, kRcvBuf) == 70000);
+  for (int i = 0; i < 300; ++i) {
+    int other = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+    set(other, kRcvBuf, 4096 + i);
+    close(other);
+    trap::net_fd_closed(other);
+  }
+  check("the sizes stay after 300 other sockets set theirs",
+        get(u, kRcvBuf) == 70000 && get(u, kSndBuf) == 50000);
+  // Both sizes set at once from two threads: each keeps its own last value.
+  std::thread snd([&] { for (int i = 1; i <= 2000; ++i) set(u, kSndBuf, 10000 + i, kData + 4096); });
+  std::thread rcv([&] { for (int i = 1; i <= 2000; ++i) set(alias, kRcvBuf, 20000 + i, kData + 8192); });
+  snd.join();
+  rcv.join();
+  check("SO_SNDBUF and SO_RCVBUF set at once from two threads",
+        get(u, kSndBuf) == 12000 && get(alias, kRcvBuf) == 22000);
+  close(alias);
+  trap::net_fd_closed(alias);
+  close(u);
+  trap::net_fd_closed(u);
+  int fresh = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+  check("a new socket on the same descriptor number starts with the host's size",
+        (fresh == u || fresh == alias) && get(fresh, kRcvBuf) != 22000 && get(fresh, kRcvBuf) > 0);
+  close(fresh);
+  trap::net_fd_closed(fresh);
+
+  // One thread sets SO_RCVBUF while another closes the socket and makes a new one on the
+  // number: a size the guest reads back is one the host socket was given (the new socket never
+  // takes the old one's). Read the guest's value first, so a set between the two reads cannot
+  // look like one.
+  std::atomic<int> cur{static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0)};
+  std::atomic<bool> done{false};
+  std::thread setter([&] {
+    while (!done.load(std::memory_order_acquire)) set(cur.load(), kRcvBuf, 30000, kData + 4096);
+  });
+  int phantom = 0;
+  for (int i = 0; i < 3000; ++i) {
+    int fd = cur.load();
+    close(fd);
+    trap::net_fd_closed(fd);
+    int next = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+    cur.store(next);
+    int64_t guest = get(next, kRcvBuf, kData + 8192);
+    int host = 0;
+    socklen_t hn = sizeof host;
+    getsockopt(next, SOL_SOCKET, SO_RCVBUF, &host, &hn);
+    if (guest == 30000 && host != 60000) ++phantom;
+  }
+  done.store(true, std::memory_order_release);
+  setter.join();
+  close(cur.load());
+  trap::net_fd_closed(cur.load());
+  printf("  (%d of 3000 new sockets read back a size their host socket was not given)\n", phantom);
+  check("a size set while the descriptor is closed and reused stays with the socket it was set on",
+        phantom == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
@@ -688,6 +777,7 @@ int main() {
   pending_error();
   ipv4_control_prefix();
   rights_control_truncation();
+  socket_buffer_sizes();
 
   // A listener on the loopback and one connection to it.
   trap::Sys r = call(B_socket, {2, SOCK_STREAM, 0});
@@ -2030,6 +2120,65 @@ int main() {
       check("connect global IPv6 on AF_INET socket preserves EAFNOSUPPORT",
             call(B_connect, {v4s.v0, G(kAddr), 28}).err == darwin::EAFNOSUPPORT_);
       close(static_cast<int>(v4s.v0));
+    }
+
+    // Verify resolve4 releases constrained workqueue concurrency via BlockingGuard.
+    // Use a private temporary root with an empty network-dns file so resolve4_linux_dns
+    // never queries /etc/resolv.conf on hosts without dnsproxyd.
+    {
+      const char* tmp = getenv("TMPDIR");
+      if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+      char dns_tmp[4096];
+      snprintf(dns_tmp, sizeof dns_tmp, "%s/socktest_bg_XXXXXX", tmp);
+      if (!mkdtemp(dns_tmp)) {
+        check("BlockingGuard temporary directory", false);
+      } else {
+        std::string saved_root = test_root;
+        std::string tmp_base = dns_tmp;
+        std::string tmp_root = tmp_base + "/root";
+        std::string tmp_dns = tmp_base + "/network-dns";
+        bool root_ok = mkdir(tmp_root.c_str(), 0700) == 0;
+        int dfd = root_ok ? open(tmp_dns.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
+        bool dns_ok = dfd >= 0;
+        if (dfd >= 0) close(dfd);
+        if (!root_ok || !dns_ok) {
+          check("BlockingGuard DNS fixture setup", false);
+        } else {
+          test_root = tmp_root;
+
+          static int guard_enters = 0;
+          static int guard_leaves = 0;
+          guard_enters = 0;
+          guard_leaves = 0;
+          auto* prev_enter = idroid::threads::g_blocking_enter;
+          auto* prev_leave = idroid::threads::g_blocking_leave;
+          bool prev_worker = idroid::threads::t_constrained_worker;
+          idroid::threads::g_blocking_enter = [](bool* active) {
+            ++guard_enters;
+            *active = true;
+          };
+          idroid::threads::g_blocking_leave = [](bool active) {
+            if (active) ++guard_leaves;
+          };
+          idroid::threads::t_constrained_worker = true;
+
+          const char host[] = "nonexistent.invalid";
+          memcpy(gmem + kAddr, host, sizeof host - 1);
+          *P<uint64_t>(kLen) = 16;
+          uint64_t ra[6] = {0, 0, G(kData), G(kLen), G(kAddr), sizeof host - 1};
+          (void)trap::resolve4(ra);
+
+          idroid::threads::t_constrained_worker = prev_worker;
+          idroid::threads::g_blocking_enter = prev_enter;
+          idroid::threads::g_blocking_leave = prev_leave;
+          test_root = saved_root;
+          check("resolve4 enters and leaves BlockingGuard on constrained worker",
+                guard_enters == 1 && guard_leaves == 1);
+        }
+        if (dns_ok) unlink(tmp_dns.c_str());
+        if (root_ok) rmdir(tmp_root.c_str());
+        rmdir(tmp_base.c_str());
+      }
     }
   }
 
