@@ -1377,33 +1377,34 @@ int main() {
         check(write(fd, zeros, sizeof zeros) == static_cast<ssize_t>(sizeof zeros),
               "region tail: wrote 8 KiB file");
         const uint64_t va = 0x402800000ull;
-        const size_t map_len = 2 * vm::kPage;
+        const size_t map_len = 3 * vm::kPage;  // 48 KiB: 8K file + 8K anon tail + 32K remainder
         void* m = mmap(reinterpret_cast<void*>(va), map_len, PROT_READ,
                        MAP_PRIVATE | MAP_FIXED, fd, 0);
-        check(m == reinterpret_cast<void*>(va), "region tail: mapped 32 KiB file");
+        check(m == reinterpret_cast<void*>(va), "region tail: mapped 48 KiB file");
         const vm::Range tail = vm::private_file_tail(sizeof zeros, map_len, host_page);
         void* ov = mmap(reinterpret_cast<void*>(va + tail.lo),
                         static_cast<size_t>(tail.hi - tail.lo), PROT_READ,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         check(ov == reinterpret_cast<void*>(va + tail.lo), "region tail: installed zero tail");
 
-        // Query +16 KiB FIRST after bumping maps_gen (exercises point-query consistency).
+        // Query +32 KiB FIRST (deep inside the file remainder) after bumping maps_gen.
         memobj::bump_maps_gen();
         memobj::Region r_hi_first{};
-        check(memobj::region(va + vm::kPage, &r_hi_first) && r_hi_first.lo == va &&
+        check(memobj::region(va + 2 * vm::kPage, &r_hi_first) && r_hi_first.lo == va &&
                   r_hi_first.hi == va + map_len && r_hi_first.offset == 0,
-              "region tail: querying +16 KiB first returns full 32 KiB region with offset 0");
+              "region tail: querying +32 KiB first returns full 48 KiB region with offset 0");
 
         // Query base and mid-tail next.
         memobj::Region r0{}, r1{};
         check(memobj::region(va, &r0) && r0.lo == va && r0.hi == va + map_len && r0.offset == 0,
-              "region tail: query at base reports contiguous 32 KiB guest region");
+              "region tail: query at base reports contiguous 48 KiB guest region");
         check(memobj::region(va + 0x2000, &r1) && r1.lo == va && r1.hi == va + map_len &&
                   r1.offset == 0,
-              "region tail: query inside sub-page tail reports parent 32 KiB guest region");
+              "region tail: query inside sub-page tail reports parent 48 KiB guest region");
 
         // Cross-task helper region_from_maps_fd() reports identical guest-aligned boundaries,
-        // both with PROCMAP_QUERY enabled and on the bounded streaming text fallback path.
+        // both with PROCMAP_QUERY enabled and on the bounded streaming text fallback path,
+        // including deep inside the remainder at +32 KiB.
         const bool saved_pq = memobj::procmap_query_enabled().load(std::memory_order_relaxed);
         for (bool use_pq : {saved_pq, false}) {
           memobj::procmap_query_enabled().store(use_pq, std::memory_order_relaxed);
@@ -1412,12 +1413,12 @@ int main() {
           memobj::Region x0{}, x1{};
           check(mfd0 >= 0 && memobj::region_from_maps_fd(mfd0, va, &x0) && x0.lo == va &&
                     x0.hi == va + map_len && x0.offset == 0,
-                use_pq ? "region tail: cross-task query at base reports 32 KiB guest region"
-                       : "region tail: cross-task text fallback at base reports 32 KiB region");
-          check(mfd1 >= 0 && memobj::region_from_maps_fd(mfd1, va + vm::kPage, &x1) &&
+                use_pq ? "region tail: cross-task query at base reports 48 KiB guest region"
+                       : "region tail: cross-task text fallback at base reports 48 KiB region");
+          check(mfd1 >= 0 && memobj::region_from_maps_fd(mfd1, va + 2 * vm::kPage, &x1) &&
                     x1.lo == va && x1.hi == va + map_len && x1.offset == 0,
-                use_pq ? "region tail: cross-task query at +16 KiB reports 32 KiB guest region"
-                       : "region tail: cross-task text fallback at +16 KiB reports 32 KiB region");
+                use_pq ? "region tail: cross-task query at +32 KiB reports 48 KiB guest region"
+                       : "region tail: cross-task text fallback at +32 KiB reports 48 KiB region");
           if (mfd0 >= 0) close(mfd0);
           if (mfd1 >= 0) close(mfd1);
         }

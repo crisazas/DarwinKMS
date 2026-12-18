@@ -1240,11 +1240,10 @@ bool region_from_maps_fd(int fd, uint64_t at, Region* out) {
     return found;
   }
   // Streaming bounded fallback when PROCMAP_QUERY is unavailable or hits a sub-page split:
-  // begin at most one guest page before `start` (to catch a split mapping immediately preceding
-  // a file remainder at `start`) and stop as soon as the first region ending above `at` and up
-  // to two following VMAs (tail + optional remainder) have been observed.
-  const uint64_t scan_from = start >= glo + vm::kPage ? start - vm::kPage : glo;
-  MapsReader reader(scan_from, glo, ghi);
+  // retain the last two VMAs preceding the first region ending above `at` (regardless of how far
+  // inside a multi-page file remainder `at` falls) and stop as soon as up to two trailing VMAs
+  // (tail + optional remainder) have been observed.
+  MapsReader reader(glo, glo, ghi);
   char* chunk = maps_scratch().chunk;
   constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
   std::vector<Region> window;
