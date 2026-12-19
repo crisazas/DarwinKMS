@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,15 +31,21 @@ EXPECTED_HOST_ORDER = [
     "xattrtest",
     "pkgspawntest",
     "bundletest",
+    "bluetoothtest",
+    "bluetoothaudiotest",
+    "audiolinktest",
     "torchtest",
     "wifitest",
     "fileporttest",
     "sensorstest",
     "msgtest",
+    "psettest",
     "memobjtest",
+    "memobjsparsetest",
     "memobjsnapshotpintest",
     "memobjsharedsnapshottest",
     "identitytest",
+    "deviceidtest",
     "iokittest",
     "scalertest",
     "signtest",
@@ -50,6 +57,8 @@ EXPECTED_HOST_ORDER = [
     "framehinttest",
     "gpulocktest",
     "frametracetest",
+    "framepacetest",
+    "swapimagestest",
     "peerwatchtest",
     "keventidletest",
     "signalkevtest",
@@ -64,6 +73,7 @@ EXPECTED_HOST_ORDER = [
     "videosurfacetest",
     "plainformtest",
     "panelreadtest",
+    "displaysockettest",
     "regiontest",
     "akstest",
     "acmtest",
@@ -84,9 +94,12 @@ EXPECTED_HOST_ORDER = [
     "clipboardrestoretest",
     "coalitionpolicytest",
     "systemeventtest",
+    "diskimagetest",
+    "methodreplytest",
     "mmaptailtest",
     "workqueue_pending",
     "sandboxtest",
+    "keventactivetest",
     "workqtest",
     "locktest",
 ]
@@ -136,13 +149,15 @@ class HostWrapperTest(unittest.TestCase):
 
         return root, log_path
 
-    def run_guest_wrapper(self, root: Path, *args: str) -> subprocess.CompletedProcess:
+    def run_guest_wrapper(self, root: Path, *args: str, cxx_host: Path | None = None) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
             "IDROID_TARGET": "local",
             "IDROID_PREPARE": "skip",
             "ANDROID_NDK": str(root / "no-such-ndk"),
         }
+        if cxx_host is not None:
+            env["CXX_HOST"] = str(cxx_host)
         return subprocess.run(
             ["/bin/sh", str(root / "scripts" / "test-guest.sh"), *args],
             cwd=str(root),
@@ -172,6 +187,25 @@ class HostWrapperTest(unittest.TestCase):
         self.assertIn("ok      locktest (host)", res.stdout)
         ran = log_path.read_text(encoding="utf-8").splitlines()
         self.assertEqual(ran, EXPECTED_HOST_ORDER)
+
+    def test_missing_prebuilt_uses_native_fallback(self):
+        root, log_path = self.make_workspace()
+        for name in ("memobjsparsetest", "tsdtest"):
+            (root / "build" / "host" / name).unlink()
+        compiler = root / "native-compiler"
+        program = f'#!/bin/sh\nprintf "%s\\n" "${{0##*/}}" >> {shlex.quote(str(log_path))}\n'
+        write_executable(compiler, "#!/bin/sh\n"
+                         "while [ \"$#\" -gt 0 ]; do\n"
+                         "  if [ \"$1\" = -o ]; then shift; output=$1; break; fi\n"
+                         "  shift\n"
+                         "done\n"
+                         "[ -n \"${output:-}\" ] || exit 2\n"
+                         f"printf '%s' {shlex.quote(program)} > \"$output\"\n"
+                         "chmod 755 \"$output\"\n")
+        res = self.run_guest_wrapper(root, cxx_host=compiler)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("ok      locktest (host)", res.stdout)
+        self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), EXPECTED_HOST_ORDER)
 
     def test_machotest_failure_fails_even_when_aiotest_prints_done(self):
         root, _ = self.make_workspace(failing_tests={"machotest"})
